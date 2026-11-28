@@ -125,17 +125,30 @@ class MineBugfixesTest(unittest.TestCase):
             g("add", "src/sync.rs", "README.md")
             g("commit", "-m", "fix(sync): enforce monotonic cursor on out-of-order refresh")
 
-            res = run_script("mine_bugfixes.py", "--repo", str(repo), "--format", "json")
+            # Add a second prod-code bugfix + extra docs-only fixes to verify --limit targets filtered count
+            (repo / "src" / "sync.rs").write_text("fn sync() { /* retry sqlite busy */ }\n", encoding="utf-8")
+            g("add", "src/sync.rs")
+            g("commit", "-m", "fix(sync): retry transient sqlite busy error")
+            (repo / "README.md").write_text("doc fix 2\n", encoding="utf-8")
+            g("add", "README.md")
+            g("commit", "-m", "fix(docs): another doc typo")
+
+            res = run_script("mine_bugfixes.py", "--repo", str(repo), "--limit", "2", "--format", "json")
             self.assertEqual(res.returncode, 0, res.stderr)
             data = json.loads(res.stdout)
-            self.assertEqual(data["dropped_non_code_only"], 2)
-            self.assertEqual(data["code_bugfixes_found"], 1)
-            commit = data["commits"][0]
+            self.assertEqual(data["dropped_non_code_only"], 1)  # skipped newest doc-only fix and stopped once 2 prod fixes found
+            self.assertEqual(data["returned"], 2)
+            by_sha = {c["subject"]: c for c in data["commits"]}
+            commit = by_sha["fix(sync): enforce monotonic cursor on out-of-order refresh"]
             self.assertEqual(commit["prod_files"], ["src/sync.rs"])
             self.assertEqual(commit["dropped_files_count"], 1)
             self.assertIn("ordering_consistency", commit["signals"])
             self.assertIn("monotonic cursor", commit["diff_preview"])
             self.assertNotIn("updated doc noise", commit["diff_preview"])
+
+            full = json.loads(run_script("mine_bugfixes.py", "--repo", str(repo), "--limit", "10", "--format", "json").stdout)
+            self.assertEqual(full["dropped_non_code_only"], 3)
+            self.assertEqual(full["returned"], 2)
 
 
 class VerifyDstTest(unittest.TestCase):

@@ -104,14 +104,22 @@ def extract_filtered_diff(repo: Path, sha: str, prod_files: list[str], max_diff_
 
 def mine_bugfixes(
     repo: Path,
-    limit: int,
-    top: int,
+    target: int,
+    max_scan: int,
+    diff_top: int,
     since: str | None,
     include_scripts: bool,
     all_commits: bool,
     max_diff_lines: int,
 ) -> dict:
-    cmd = ["log", "--no-merges", f"-n{limit}", "--format=%x1e%H%x1f%ad%x1f%s%x1f%b%x1f", "--date=short", "--name-only"]
+    cmd = [
+        "log",
+        "--no-merges",
+        f"-n{max_scan}",
+        "--format=%x1e%H%x1f%ad%x1f%s%x1f%b%x1f",
+        "--date=short",
+        "--name-only",
+    ]
     if since:
         cmd.insert(1, f"{since}..HEAD")
     raw = git(repo, *cmd)
@@ -168,22 +176,31 @@ def mine_bugfixes(
                 "score": score,
             }
         )
+        if len(candidates) >= target:
+            break
 
     candidates.sort(key=lambda c: (-c["score"], c["date"]), reverse=False)
-    selected = candidates[:top]
 
-    for item in selected:
-        item["diff_preview"] = extract_filtered_diff(repo, item["full_sha"], item["prod_files"], max_diff_lines=max_diff_lines)
+    for idx, item in enumerate(candidates):
+        if idx < diff_top and max_diff_lines > 0:
+            item["diff_preview"] = extract_filtered_diff(
+                repo, item["full_sha"], item["prod_files"], max_diff_lines=max_diff_lines
+            )
+        else:
+            item["diff_preview"] = ""
         item.pop("full_sha", None)
 
     return {
         "repo": str(repo),
+        "target_filtered": target,
+        "max_scan": max_scan,
         "commits_scanned": scanned,
         "dropped_non_bugfix": dropped_non_bugfix,
         "dropped_non_code_only": dropped_non_code,
         "code_bugfixes_found": len(candidates),
-        "returned": len(selected),
-        "commits": selected,
+        "returned": len(candidates),
+        "diff_previews_included": min(len(candidates), diff_top) if max_diff_lines > 0 else 0,
+        "commits": candidates,
     }
 
 
@@ -191,10 +208,10 @@ def render_markdown(report: dict) -> str:
     lines = [
         f"# Production Bugfix Mining (`{Path(report['repo']).name}`)",
         "",
-        f"- Commits scanned: `{report['commits_scanned']}`",
+        f"- Target filtered production-code bugfixes: `{report['target_filtered']}` (scanned `{report['commits_scanned']}` / max `{report['max_scan']}` commits)",
         f"- Dropped (non-bugfix): `{report['dropped_non_bugfix']}`",
         f"- Dropped (no production code files touched): `{report['dropped_non_code_only']}`",
-        f"- Production-code bugfixes matched: `{report['code_bugfixes_found']}` (showing top `{report['returned']}`)",
+        f"- Filtered production-code bugfixes returned: `{report['returned']}` (with prod-only diff previews on top `{report['diff_previews_included']}`)",
         "",
         "Each entry below includes ONLY filtered production source files and production code diff hunks.",
         "",
@@ -221,12 +238,13 @@ def render_markdown(report: dict) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Target git repository (default: cwd)")
-    parser.add_argument("--limit", type=int, default=100, help="Number of recent commits to inspect (default: 100)")
-    parser.add_argument("--top", type=int, default=25, help="Top scored production bugfixes to return (default: 25)")
+    parser.add_argument("--limit", type=int, default=100, help="Target number of filtered production-code bugfixes to return (default: 100)")
+    parser.add_argument("--max-scan", type=int, default=1500, help="Maximum raw git commits to walk while collecting filtered bugfixes (default: 1500)")
+    parser.add_argument("--diff-top", type=int, default=25, help="Include prod-only diff previews for top N scored commits (default: 25)")
     parser.add_argument("--since", default=None, help="Optional base git ref/tag (inspect <since>..HEAD)")
     parser.add_argument("--include-scripts", action="store_true", help="Include scripts/ files as production code")
     parser.add_argument("--all-commits", action="store_true", help="Do not filter by bugfix commit message keywords (still filters by prod code files)")
-    parser.add_argument("--diff-lines", type=int, default=18, help="Max prod diff lines per commit (0 to omit, default: 18)")
+    parser.add_argument("--diff-lines", type=int, default=16, help="Max prod diff lines per top commit (0 to omit, default: 16)")
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
     args = parser.parse_args()
 
@@ -234,8 +252,9 @@ def main() -> int:
     try:
         report = mine_bugfixes(
             repo=root,
-            limit=args.limit,
-            top=args.top,
+            target=args.limit,
+            max_scan=args.max_scan,
+            diff_top=args.diff_top,
             since=args.since,
             include_scripts=args.include_scripts,
             all_commits=args.all_commits,

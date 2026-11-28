@@ -24,10 +24,10 @@ When the user asks to design and build DST from scratch (or retrofit an existing
 
 1. **Stage 1 (`dst-mine`)**: Launch two parallel read-only subagents:
    - Subagent A runs `scripts/audit_nondeterminism.py --repo <repo>` and audits OS boundaries & dual-write crash windows.
-   - Subagent B runs `scripts/mine_bugfixes.py --repo <repo> --limit 100` (code-only pre-filtered) and classifies historical bugs into `Fault`, `Oracle`, or `Chaos Op`.
+   - Subagent B runs `scripts/mine_bugfixes.py --repo <repo> --limit 100` (walks history until 100 filtered production-code bugfixes are collected) and classifies historical bugs into `Fault`, `Oracle`, or `Chaos Op`.
    - Merge into a 1–2 page blueprint saved outside the repo in `$TMPDIR/dst-<repo>/blueprint.md`.
 2. **Stage 2 (`dst-build`)**: Execute Wave 1 -> Wave 4 strictly in order. Never skip the Wave 1 same-seed double-run digest guard.
-3. **Stage 3 (`dst-verify`)**: Spawn a fresh independent reviewer subagent to run `scripts/verify_dst.py` (`imports`, `determinism`, `telemetry`, and `sabotage` with automatic rollback). If any check fails, loop back to `dst-build`.
+3. **Stage 3 (`dst-verify`)**: Spawn **three parallel independent adversarial reviewer subagents** (Real-Logic Wiring Auditor, Fault Injection Depth Auditor, and State & Oracle Depth Auditor) backed by `scripts/verify_dst.py` (`imports`, `determinism`, `telemetry`, and auto-reverted `sabotage` probes). Any `FAIL` loops back to `dst-build`.
 4. **Stage 4 (`dst-triage`)**: Whenever a chaos/soak seed fails, run `dst-triage` to classify `NON_DETERMINISTIC_LEAK`, `HARNESS_FAKE_BUG`, `OVERSTRICT_ORACLE`, or `PROD_BUG`, fix cleanly, and lock verified bugs into `corpus/regressions.txt`.
 
 ## Non-Negotiable Rules

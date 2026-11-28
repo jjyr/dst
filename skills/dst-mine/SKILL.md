@@ -25,11 +25,11 @@ Launch two independent read-only subagents in parallel (or run both tracks clean
    - **Out of scope**: pure parsers, CLI argument formatting, or native GUI rendering.
 
 ### Track B: Production-Code Bugfix History Mining
-1. Run the bundled bugfix miner (it automatically drops commits that touch zero production source files and strips docs/assets/lockfiles/tests from diffs):
+1. Run the bundled bugfix miner (it walks git history until it collects **100 filtered production-code bugfixes**, automatically dropping non-bugfix commits and commits touching zero production source files, and stripping docs/assets/lockfiles/tests from diffs):
    ```sh
-   python3 scripts/mine_bugfixes.py --repo <repo_path> --limit 100 --top 25 --format markdown
+   python3 scripts/mine_bugfixes.py --repo <repo_path> --limit 100 --diff-top 25 --format markdown
    ```
-   (Use `--since <tag>` when scoping to a recent release cycle.)
+   (Use `--since <tag>` when scoping to a recent release cycle, or `--max-scan <N>` to bound deep history walks.)
 2. Read the pre-filtered production-code bugfixes and classify each high-signal commit into one bucket:
    - **`Fault`**: needs a concrete injectable fault (e.g., `SQLITE_BUSY`, mid-dual-write crash, packet reorder, half-open blackhole, backward clock jump, transient 500/409).
    - **`Oracle`**: needs an always-on invariant check (e.g., monotonic revision/cursor, Read-Your-Writes, At-Most-Once, zero-dial `AuthFailed`, no orphan resources, DB integrity).

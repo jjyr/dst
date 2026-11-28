@@ -36,7 +36,7 @@ npx skills add /Users/jjy/Workspace/dst --list
 | `dst` | Orchestrator | End-to-end DST adoption or routing to the right sub-skill |
 | `dst-mine` | Read-only Recon (2 parallel agents) | Scan nondeterminism leaks + mine recent production bugfixes into a compact blueprint |
 | `dst-build` | Implementation | Build seams, real-logic harness, oracles, per-instance failpoints, chaos, and shrinker in 4 waves |
-| `dst-verify` | Independent Auditor | Prove the sim exercises real production logic (import audit, 2x digest check, Armed-vs-Fired, sabotage probe) |
+| `dst-verify` | 3 Parallel Independent Auditors | Deeply audit (1) real-logic wiring + sabotage, (2) fault-injection realism & dual-write placement, and (3) state/oracle invariant depth |
 | `dst-triage` | Failure Debugger | Triage a failing seed (3x stability, shrink, Fake/Oracle vs production bug verdict, corpus recording) |
 
 ## Scripts (Python 3 stdlib only)
