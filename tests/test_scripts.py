@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -868,6 +869,30 @@ class TriageSeedTest(unittest.TestCase):
             self.assertIn("src/wal.cpp:2", text)
             self.assertIn("src/replica.zig:2", text)
             packet.unlink()
+
+
+class SkillPackagingTest(unittest.TestCase):
+    def test_skills_have_no_symlinks_and_match_source(self):
+        # 1. Mechanical sync check (zero symlinks + byte-identical copies)
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "sync_skills.py"), "--check"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        # 2. Every scripts/*.py and references/*.md referenced in each SKILL.md must exist inside that skill dir
+        ref_re = re.compile(r"\b((?:scripts|references)/[A-Za-z0-9_.-]+\.(?:py|md))\b")
+        for skill_md in sorted((ROOT / "skills").glob("*/SKILL.md")):
+            skill_dir = skill_md.parent
+            text = skill_md.read_text(encoding="utf-8")
+            for rel_ref in sorted(set(ref_re.findall(text))):
+                target = skill_dir / rel_ref
+                self.assertTrue(
+                    target.is_file() and not target.is_symlink(),
+                    f"{skill_md.relative_to(ROOT)} references missing/symlinked {rel_ref}",
+                )
 
 
 if __name__ == "__main__":

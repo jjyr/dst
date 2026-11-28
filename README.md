@@ -41,7 +41,12 @@ npx skills add /Users/jjy/Workspace/dst --list
 
 ## Scripts (Python 3 stdlib only)
 
-Shared scripts live under `scripts/` and are exposed inside each skill directory via relative symlinks:
+Canonical scripts and references live under `scripts/` and `references/` and are synced into each self-contained `skills/<name>/` directory as real files (zero symlinks, so `npx skills add` installs cleanly with zero warnings across macOS, Linux, and Windows):
+
+```sh
+python3 tools/sync_skills.py        # sync root scripts/ & references/ into skills/*/
+python3 tools/sync_skills.py --check
+```
 
 - `scripts/audit_nondeterminism.py`: Polyglot scanner for wall-clock calls, unseeded RNG/UUID/map iteration, raw OS exec/network I/O, process-global mutable state, and dual-write crash window candidates.
 - `scripts/mine_bugfixes.py`: Extracts recent bugfix commits touching **production source files only**, filters out non-code noise, scores concurrency/crash/sync signals, and emits code-only diff hunks.
