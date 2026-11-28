@@ -1,0 +1,64 @@
+# DST — Deterministic Simulation Testing Skill Pack
+
+A zero-intrusion, cross-language Agent Skill pack for designing, building, auditing, and debugging **Deterministic Simulation Testing (DST)** harnesses across **Rust, Go, TypeScript/JavaScript, and Python** projects.
+
+It combines **1 orchestrator skill + 4 focused sub-skills** with **4 zero-dependency Python scripts** so mechanical checks stay deterministic and honest while agents focus strictly on architecture, code, and failure judgment.
+
+- **Zero intrusion**: Never drops config files (`.dst.json`, scratch plans, or triage dumps) into target repositories. Auto-detects repo layout and writes temporary packets strictly to `$TMPDIR`.
+- **History-driven**: Mines recent production-code bugfix commits (stripping docs, assets, lockfiles, and test-only commits) so DST targets real failure modes of the codebase rather than generic toy scenarios.
+- **Anti-theater verification**: Uses an independent reviewer subagent plus mechanical import checks, same-seed double-run digest checks, Armed-vs-Fired honesty gates, and auto-reverted production sabotage probes to prove the simulation drives real production logic.
+- **Harness-vs-production triage**: Automates 3x repeatability checks, shrinking, and context packaging to distinguish nondeterminism leaks, unfaithful fakes, over-strict oracles, and real business-logic bugs.
+
+## Install
+
+Install via [`vercel-labs/skills`](https://github.com/vercel-labs/skills):
+
+```sh
+npx skills add jjyr/dst
+```
+
+Or install locally from this checkout:
+
+```sh
+npx skills add /Users/jjy/Workspace/dst -g
+```
+
+List included skills:
+
+```sh
+npx skills add /Users/jjy/Workspace/dst --list
+```
+
+## Skills
+
+| Skill | Role | When to use |
+| --- | --- | --- |
+| `dst` | Orchestrator | End-to-end DST adoption or routing to the right sub-skill |
+| `dst-mine` | Read-only Recon (2 parallel agents) | Scan nondeterminism leaks + mine recent production bugfixes into a compact blueprint |
+| `dst-build` | Implementation | Build seams, real-logic harness, oracles, per-instance failpoints, chaos, and shrinker in 4 waves |
+| `dst-verify` | Independent Auditor | Prove the sim exercises real production logic (import audit, 2x digest check, Armed-vs-Fired, sabotage probe) |
+| `dst-triage` | Failure Debugger | Triage a failing seed (3x stability, shrink, Fake/Oracle vs production bug verdict, corpus recording) |
+
+## Scripts (Python 3 stdlib only)
+
+Shared scripts live under `scripts/` and are exposed inside each skill directory via relative symlinks:
+
+- `scripts/audit_nondeterminism.py`: Polyglot scanner for wall-clock calls, unseeded RNG/UUID/map iteration, raw OS exec/network I/O, process-global mutable state, and dual-write crash window candidates.
+- `scripts/mine_bugfixes.py`: Extracts recent bugfix commits touching **production source files only**, filters out non-code noise, scores concurrency/crash/sync signals, and emits code-only diff hunks.
+- `scripts/verify_dst.py`: Mechanical integrity checks (`imports`, `determinism`, `telemetry`, `sabotage` with automatic rollback).
+- `scripts/triage_seed.py`: Mechanical failure pre-triage (`repro` with 3x repeatability + shrink + `$TMPDIR` context packet, and `record` for regression corpus maintenance).
+
+## Quick Start
+
+```text
+Use $dst to design and build deterministic simulation testing for this repository.
+Use $dst-mine to scan nondeterminism leaks and mine recent bugfixes.
+Use $dst-verify to audit whether our simulation actually tests real production logic.
+Use $dst-triage to investigate failing seed 42 in scenario chaos.
+```
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
