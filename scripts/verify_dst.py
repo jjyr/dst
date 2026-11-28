@@ -25,7 +25,12 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-SOURCE_EXTS = {".rs", ".go", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", ".py"}
+SOURCE_EXTS = {
+    ".rs", ".go", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+    ".py", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh",
+    ".java", ".kt", ".kts", ".scala", ".cs", ".zig", ".swift",
+    ".rb", ".ex", ".exs", ".php",
+}
 VALID_DIMENSIONS = ("wiring", "faults", "oracle")
 VALID_LEDGER_STATUSES = {"open", "covered", "not_applicable", "deferred"}
 
@@ -78,33 +83,45 @@ def _file_sha256(path: Path) -> str:
 
 
 def _discover_prod_packages(root: Path, sim_dir: Path, prod_dirs: list[str] | None) -> list[str]:
-    """Infer production package/crate names across Rust/Go/TS/Python without repo config."""
+    """Infer production package/crate/module names across 14 languages without repo config."""
     names: set[str] = set()
     sim_resolved = sim_dir.resolve()
+
+    def _add_alias(name: str) -> None:
+        cleaned = name.strip()
+        if not cleaned:
+            return
+        names.add(cleaned)
+        if "-" in cleaned:
+            names.add(cleaned.replace("-", "_"))
 
     if prod_dirs:
         for d in prod_dirs:
             p = (root / d).resolve()
             if p == sim_resolved:
                 continue
-            names.add(p.name)
-            names.add(p.name.replace("-", "_"))
+            _add_alias(p.name)
             cargo = p / "Cargo.toml"
             if cargo.is_file():
                 m = re.search(r'^\s*name\s*=\s*"([^"]+)"', cargo.read_text(errors="ignore"), re.M)
                 if m:
-                    names.add(m.group(1))
-                    names.add(m.group(1).replace("-", "_"))
+                    _add_alias(m.group(1))
+            for csproj in p.glob("*.csproj"):
+                _add_alias(csproj.stem)
+                txt = csproj.read_text(errors="ignore")
+                for tag in ("AssemblyName", "RootNamespace"):
+                    tm = re.search(rf"<{tag}>([^<]+)</{tag}>", txt)
+                    if tm:
+                        _add_alias(tm.group(1))
         return sorted(names)
 
-    # Auto-detect Rust workspace crates
-    for cargo in root.glob("crates/*/Cargo.toml"):
-        if cargo.parent.resolve() == sim_resolved:
+    # Auto-detect Rust workspace crates (and root Cargo.toml)
+    for cargo in [root / "Cargo.toml", *root.glob("crates/*/Cargo.toml")]:
+        if not cargo.is_file() or cargo.parent.resolve() == sim_resolved:
             continue
         m = re.search(r'^\s*name\s*=\s*"([^"]+)"', cargo.read_text(errors="ignore"), re.M)
         if m:
-            names.add(m.group(1))
-            names.add(m.group(1).replace("-", "_"))
+            _add_alias(m.group(1))
 
     # Auto-detect Go module & top-level packages
     go_mod = root / "go.mod"
@@ -116,15 +133,74 @@ def _discover_prod_packages(root: Path, sim_dir: Path, prod_dirs: list[str] | No
                 if (root / sub).is_dir() and (root / sub).resolve() != sim_resolved:
                     names.add(f"{mod}/{sub}")
 
-    # Auto-detect TS/Python packages
-    for sub in ("src", "packages", "lib", "app", "core", "server"):
+    # Auto-detect JVM (Java/Kotlin/Scala) package prefixes under src/main/*
+    for jvm_root in (
+        root / "src" / "main" / "java",
+        root / "src" / "main" / "kotlin",
+        root / "src" / "main" / "scala",
+    ):
+        if jvm_root.is_dir() and jvm_root.resolve() != sim_resolved:
+            for src_file in sorted(jvm_root.rglob("*"))[:80]:
+                if src_file.is_file() and src_file.suffix in {".java", ".kt", ".scala"}:
+                    pm = re.search(r"^\s*package\s+([A-Za-z_][\w.]*)", src_file.read_text(errors="ignore"), re.M)
+                    if pm:
+                        names.add(pm.group(1))
+                        parts = pm.group(1).split(".")
+                        if len(parts) >= 2:
+                            names.add(".".join(parts[:2]))
+
+    # Auto-detect C# .csproj assemblies/namespaces
+    for csproj in root.rglob("*.csproj"):
+        if csproj.parent.resolve() == sim_resolved or sim_resolved in csproj.resolve().parents:
+            continue
+        _add_alias(csproj.stem)
+        txt = csproj.read_text(errors="ignore")
+        for tag in ("AssemblyName", "RootNamespace"):
+            tm = re.search(rf"<{tag}>([^<]+)</{tag}>", txt)
+            if tm:
+                _add_alias(tm.group(1))
+
+    # Auto-detect Swift Package.swift targets under Sources/
+    sources_dir = root / "Sources"
+    if (root / "Package.swift").is_file() and sources_dir.is_dir():
+        for child in sources_dir.iterdir():
+            if child.is_dir() and child.resolve() != sim_resolved and not child.name.startswith("."):
+                _add_alias(child.name)
+
+    # Auto-detect Elixir lib/<app> and mix.exs modules
+    mix_exs = root / "mix.exs"
+    if mix_exs.is_file():
+        for ex_file in sorted((root / "lib").rglob("*.ex"))[:50] if (root / "lib").is_dir() else []:
+            if sim_resolved in ex_file.resolve().parents:
+                continue
+            mm = re.search(r"^\s*defmodule\s+([A-Z][\w.]*)", ex_file.read_text(errors="ignore"), re.M)
+            if mm:
+                names.add(mm.group(1).split(".")[0])
+
+    # Auto-detect PHP PSR-4 namespaces from composer.json
+    composer = root / "composer.json"
+    if composer.is_file():
+        try:
+            cdata = json.loads(composer.read_text(encoding="utf-8", errors="ignore"))
+            for ns in (cdata.get("autoload") or {}).get("psr-4", {}):
+                clean_ns = ns.strip("\\")
+                if clean_ns:
+                    names.add(clean_ns)
+        except (ValueError, AttributeError):
+            pass
+
+    # Auto-detect C/C++, Zig, TS, Python, Ruby common source trees & headers/modules
+    for sub in ("src", "include", "packages", "lib", "app", "core", "server", "engine"):
         p = root / sub
         if p.is_dir() and p.resolve() != sim_resolved:
             names.add(sub)
             for child in p.iterdir():
-                if child.is_dir() and child.resolve() != sim_resolved and not child.name.startswith("."):
-                    names.add(child.name)
-                    names.add(child.name.replace("-", "_"))
+                if child.resolve() == sim_resolved or child.name.startswith("."):
+                    continue
+                if child.is_dir():
+                    _add_alias(child.name)
+                elif child.is_file() and child.suffix in {".zig", ".h", ".hpp", ".hh", ".rb"}:
+                    _add_alias(child.stem)
 
     return sorted(names)
 

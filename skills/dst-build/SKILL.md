@@ -1,17 +1,21 @@
 ---
 name: dst-build
-description: Implement or expand a Deterministic Simulation Testing (DST) harness in four disciplined waves (seams & determinism lock, real-logic scenarios & universal oracle, dual-write failpoints & honest telemetry, swarm chaos & shrinker), closing coverage_ledger.jsonl seed rows along the way. Loads only the matching language guide (Rust, Go, TypeScript, or Python).
+description: Implement or expand a Deterministic Simulation Testing (DST) harness in four disciplined waves (seams & determinism lock, real-logic scenarios & universal oracle, dual-write failpoints & honest telemetry, swarm chaos & shrinker), closing coverage_ledger.jsonl seed rows along the way. Loads only the matching language guide when available (Rust, Go, TypeScript, Python, C/C++, JVM, Zig) or falls back to universal principles.
 ---
 
 # DST Build — Wave-Based Implementation
 
 Build a real, deterministic, high-signal simulation harness strictly in waves.
 
-Read [references/principles.md](references/principles.md) AND **only the matching language reference**:
+Read [references/principles.md](references/principles.md) AND **only the matching language reference** (if available):
 - Rust -> [references/rust.md](references/rust.md)
 - Go -> [references/go.md](references/go.md)
 - TypeScript/JS -> [references/ts.md](references/ts.md)
 - Python -> [references/python.md](references/python.md)
+- C/C++ -> [references/cpp.md](references/cpp.md)
+- Java / Kotlin / Scala -> [references/jvm.md](references/jvm.md)
+- Zig -> [references/zig.md](references/zig.md)
+- Other supported script languages (C#, Swift, Ruby, Elixir, PHP) -> apply the 6 universal seams directly from [references/principles.md](references/principles.md).
 
 ## Pre-Build State Check
 

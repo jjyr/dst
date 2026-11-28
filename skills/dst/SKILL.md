@@ -1,6 +1,6 @@
 ---
 name: dst
-description: Orchestrate Deterministic Simulation Testing (DST) across any Rust, Go, TypeScript, or Python repository without intruding on repo config. Routes to specialized sub-skills and subagents for nondeterminism & bugfix mining (dst-mine), wave-based implementation (dst-build), dynamically sized read-only adversarial verification with mechanical reconciliation (dst-verify), and failing-seed harness-vs-prod triage (dst-triage).
+description: Orchestrate Deterministic Simulation Testing (DST) across polyglot repositories (Rust, Go, TypeScript/JS, Python, C/C++, Java, Kotlin, Scala, C#, Zig, Swift, Ruby, Elixir, PHP) without intruding on repo config. Routes to specialized sub-skills and subagents for nondeterminism & bugfix mining (dst-mine), wave-based implementation (dst-build), dynamically sized read-only adversarial verification with mechanical reconciliation (dst-verify), and failing-seed harness-vs-prod triage (dst-triage).
 ---
 
 # DST — Deterministic Simulation Testing Orchestrator

@@ -17,22 +17,24 @@ from pathlib import Path
 
 PROD_CODE_EXTS = {
     ".rs", ".go", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
-    ".py", ".java", ".kt", ".kts", ".swift", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
-    ".zig", ".cs", ".rb", ".ex", ".exs", ".sql",
+    ".py", ".java", ".kt", ".kts", ".scala", ".swift", ".c", ".cc", ".cpp", ".cxx",
+    ".h", ".hpp", ".hh", ".zig", ".cs", ".rb", ".ex", ".exs", ".php", ".sql",
 }
 
 NON_PROD_DIRS = {
     "docs", "doc", "website", "site", "web-docs", "examples", "example",
-    "benchmarks", "benches", "bench", "fixtures", "testdata", "tests", "test",
+    "benchmarks", "benches", "bench", "fixtures", "testdata", "tests", "test", "spec",
     "__tests__", "e2e", "acceptance", ".github", ".circleci", "sim", "dst",
 }
 
 TEST_FILE_PATTERNS = (
-    re.compile(r"(?:^|/)test_[^/]+\.py$"),
-    re.compile(r"(?:^|/)[^/]+_test\.(?:go|rs|py|ts|js)$"),
-    re.compile(r"(?:^|/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$"),
-    re.compile(r"(?:^|/)tests?\.rs$"),
-    re.compile(r"(?:^|/)tests?/"),
+    re.compile(r"(?:^|/)test_[^/]+\.(?:py|c|cc|cpp|cxx|zig|rb)$", re.I),
+    re.compile(r"(?:^|/)[^/]+_test\.(?:go|rs|py|ts|js|c|cc|cpp|cxx|zig|rb|exs|php)$", re.I),
+    re.compile(r"(?:^|/)[^/]+_spec\.rb$", re.I),
+    re.compile(r"(?:^|/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$", re.I),
+    re.compile(r"(?:^|/)tests?\.rs$", re.I),
+    re.compile(r"(?:^|/)tests?/", re.I),
+    re.compile(r"(?:^|/)(?:Test[^/]+|[^/]+(?:Tests?|IT|Spec|Suite))\.(?:java|kt|kts|scala|cs|swift|php)$"),
 )
 
 NON_FIX_PREFIX_RE = re.compile(r"^(?:test|tests|docs|doc|chore|style|ci|build|perf)(?:\([^)]*\))?!?:", re.I)

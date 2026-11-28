@@ -127,6 +127,155 @@ class AuditNondeterminismTest(unittest.TestCase):
             ext_lines = {dw["external_line"] for dw in data["dual_write_candidates"]}
             self.assertEqual(ext_lines, {2, 7})
 
+    def test_extended_languages_and_comment_string_masking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src").mkdir()
+            (repo / "src" / "main" / "java" / "com" / "acme").mkdir(parents=True)
+            (repo / "Sources" / "Core").mkdir(parents=True)
+            (repo / "lib").mkdir()
+
+            # C++ with real leaks + masked block comment and string literal
+            (repo / "src" / "store.cpp").write_text(
+                "void run() {\n"
+                "    auto t = std::chrono::system_clock::now();\n"
+                "    std::unordered_map<int, int> m;\n"
+                '    const char* msg = "std::random_device";\n'
+                "    /* gettimeofday(nullptr, nullptr); */\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Java + dual-write with SQL string literal + excluded Java test file
+            (repo / "src" / "main" / "java" / "com" / "acme" / "Svc.java").write_text(
+                "package com.acme;\n"
+                "class Svc {\n"
+                "    void f() {\n"
+                "        long t = System.currentTimeMillis();\n"
+                "        String id = UUID.randomUUID().toString();\n"
+                "        HttpClient.newHttpClient();\n"
+                '        db.run("INSERT INTO jobs VALUES (1)");\n'
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "main" / "java" / "com" / "acme" / "SvcTest.java").write_text(
+                "class SvcTest { void t() { Thread.sleep(1); } }\n", encoding="utf-8"
+            )
+            # Kotlin + excluded test
+            (repo / "src" / "Sync.kt").write_text(
+                "fun sync() { val t = Clock.System.now(); GlobalScope.launch {} }\n", encoding="utf-8"
+            )
+            (repo / "src" / "SyncTest.kt").write_text(
+                "fun t() { Thread.sleep(1) }\n", encoding="utf-8"
+            )
+            # Scala + excluded spec
+            (repo / "src" / "Job.scala").write_text(
+                "object Job { val x = scala.util.Random.nextInt(); val ec = ExecutionContext.Implicits.global }\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "JobSpec.scala").write_text(
+                "object JobSpec { Thread.sleep(1) }\n", encoding="utf-8"
+            )
+            # C# + excluded test
+            (repo / "src" / "Worker.cs").write_text(
+                "class Worker { void Run() { var t = DateTime.UtcNow; var g = Guid.NewGuid(); } }\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "WorkerTests.cs").write_text(
+                "class WorkerTests { void T() { Thread.Sleep(1); } }\n", encoding="utf-8"
+            )
+            # Zig with inline test block that MUST be stripped
+            (repo / "src" / "replica.zig").write_text(
+                "pub fn step() void {\n"
+                "    _ = std.time.milliTimestamp();\n"
+                "    _ = std.crypto.random;\n"
+                "}\n"
+                'test "inline zig test" {\n'
+                "    std.Thread.sleep(10);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Swift + excluded test
+            (repo / "Sources" / "Core" / "Sync.swift").write_text(
+                "func run() { _ = Date.now; _ = URLSession.shared }\n", encoding="utf-8"
+            )
+            (repo / "Sources" / "Core" / "SyncTests.swift").write_text(
+                "func t() { _ = Process() }\n", encoding="utf-8"
+            )
+            # Ruby + excluded spec
+            (repo / "lib" / "worker.rb").write_text(
+                "def run\n  t = Time.now\n  id = SecureRandom.hex\n  # sleep(5)\nend\n", encoding="utf-8"
+            )
+            (repo / "lib" / "worker_spec.rb").write_text("sleep(1)\n", encoding="utf-8")
+            # Elixir + excluded test
+            (repo / "lib" / "node.ex").write_text(
+                "defmodule Node do\n  def f, do: {System.system_time(), :crypto.strong_rand_bytes(8)}\nend\n",
+                encoding="utf-8",
+            )
+            (repo / "lib" / "node_test.exs").write_text("Process.sleep(1)\n", encoding="utf-8")
+            # PHP + excluded test
+            (repo / "src" / "Client.php").write_text(
+                "<?php\n$t = microtime(true);\n$b = random_bytes(16);\n", encoding="utf-8"
+            )
+            (repo / "src" / "ClientTest.php").write_text("<?php sleep(1);\n", encoding="utf-8")
+
+            res = run_script("audit_nondeterminism.py", "--repo", str(repo), "--format", "json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(
+                data["languages"],
+                ["cpp", "csharp", "elixir", "java", "kotlin", "php", "ruby", "scala", "swift", "zig"],
+            )
+            self.assertEqual(data["files_scanned"], 10)
+            rule_ids = {
+                item["rule_id"]
+                for items in data["findings_by_category"].values()
+                for item in items
+            }
+            for expected in (
+                "cpp.chrono_now",
+                "cpp.unordered_container",
+                "java.system_time",
+                "java.unseeded_rng",
+                "kotlin.system_time",
+                "kotlin.thread_spawn",
+                "scala.unseeded_rng",
+                "scala.thread_spawn",
+                "csharp.datetime_now",
+                "csharp.unseeded_rng",
+                "zig.std_time",
+                "zig.os_rng",
+                "swift.date_now",
+                "swift.raw_net",
+                "ruby.time_now",
+                "ruby.rng",
+                "elixir.time_now",
+                "elixir.rng",
+                "php.time_now",
+                "php.rng",
+            ):
+                self.assertIn(expected, rule_ids)
+
+            # Masked comments/strings, excluded test files, and Zig inline test blocks must NOT trigger
+            for forbidden in (
+                "cpp.os_rng",
+                "cpp.c_time",
+                "java.thread_sleep",
+                "kotlin.thread_sleep",
+                "scala.thread_sleep",
+                "csharp.sleep",
+                "zig.thread_sleep",
+                "swift.process_exec",
+                "ruby.sleep",
+                "elixir.sleep",
+                "php.sleep",
+            ):
+                self.assertNotIn(forbidden, rule_ids)
+
+            # SQL string inside Svc.java still triggers dual-write candidate
+            self.assertEqual(data["total_dual_write_candidates"], 1)
+            self.assertEqual(data["dual_write_candidates"][0]["file"], "src/main/java/com/acme/Svc.java")
+
 
 class MineBugfixesTest(unittest.TestCase):
     def test_filters_non_code_commits_and_strips_non_code_diff_hunks(self):
@@ -613,6 +762,54 @@ class VerifyDstTest(unittest.TestCase):
             self.assertTrue(out_md.is_file())
             self.assertIn("APPROVED", out_md.read_text(encoding="utf-8"))
 
+    def test_imports_discovery_for_extended_languages(self):
+        cases = [
+            (
+                "java",
+                {"src/main/java/com/acme/engine/Store.java": "package com.acme.engine;\npublic class Store {}\n"},
+                "sim",
+                {"SimWorld.java": "import com.acme.engine.Store;\nclass SimWorld {}\n"},
+            ),
+            (
+                "csharp",
+                {"Engine/Acme.Engine.csproj": "<Project><PropertyGroup><RootNamespace>Acme.Engine</RootNamespace></PropertyGroup></Project>\n"},
+                "Sim",
+                {"World.cs": "using Acme.Engine;\nclass World {}\n"},
+            ),
+            (
+                "zig",
+                {"build.zig": "// zig\n", "src/replica.zig": "pub const ok = true;\n"},
+                "sim",
+                {"vopr.zig": 'const replica = @import("replica.zig");\n'},
+            ),
+            (
+                "swift",
+                {"Package.swift": "// swift-tools-version:5.9\n", "Sources/EngineCore/Node.swift": "public struct Node {}\n"},
+                "Sim",
+                {"World.swift": "import EngineCore\n"},
+            ),
+            (
+                "cpp",
+                {"CMakeLists.txt": "project(demo)\n", "include/wal.hpp": "struct Wal {};\n"},
+                "sim",
+                {"main.cpp": '#include "wal.hpp"\nint main() { return 0; }\n'},
+            ),
+        ]
+        for label, prod_files, sim_rel, sim_files in cases:
+            with self.subTest(lang=label), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                for rel, body in prod_files.items():
+                    p = repo / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(body, encoding="utf-8")
+                for rel, body in sim_files.items():
+                    p = repo / sim_rel / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(body, encoding="utf-8")
+                res = run_script("verify_dst.py", "--repo", str(repo), "--format", "json", "imports", "--sim-dir", sim_rel)
+                self.assertEqual(res.returncode, 0, f"{label}: {res.stdout} {res.stderr}")
+                self.assertEqual(json.loads(res.stdout)["verdict"], "PASS")
+
 
 class TriageSeedTest(unittest.TestCase):
     def test_repro_classification_and_corpus_dedup(self):
@@ -646,6 +843,31 @@ class TriageSeedTest(unittest.TestCase):
             self.assertEqual(r1.returncode, 0)
             self.assertEqual(r2.returncode, 0)
             self.assertEqual(len(corpus.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_extracts_snippets_for_extended_languages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src").mkdir()
+            (repo / "src" / "wal.cpp").write_text("int a = 1;\nassert(rev >= prev);\n", encoding="utf-8")
+            (repo / "src" / "replica.zig").write_text("const x = 1;\nstd.debug.assert(ok);\n", encoding="utf-8")
+            rep = run_script(
+                "triage_seed.py",
+                "--repo",
+                str(repo),
+                "--format",
+                "json",
+                "repro",
+                "--run-cmd",
+                f'{sys.executable} -c "import sys; print(\'FAIL at src/wal.cpp:2 and src/replica.zig:2\', file=sys.stderr); sys.exit(1)"',
+                "--repeats",
+                "2",
+            )
+            self.assertEqual(rep.returncode, 0, rep.stderr)
+            packet = Path(json.loads(rep.stdout)["packet_path"])
+            text = packet.read_text(encoding="utf-8")
+            self.assertIn("src/wal.cpp:2", text)
+            self.assertIn("src/replica.zig:2", text)
+            packet.unlink()
 
 
 if __name__ == "__main__":

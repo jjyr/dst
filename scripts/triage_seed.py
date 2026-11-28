@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 
 FILE_LINE_RE = re.compile(
-    r"(?P<path>[A-Za-z0-9_./-]+\.(?:rs|go|ts|tsx|js|jsx|py)):(?P<line>\d+)"
+    r"(?P<path>[A-Za-z0-9_./-]+\.(?:rs|go|ts|tsx|mts|cts|js|jsx|mjs|cjs|py|c|cc|cpp|cxx|h|hpp|hh|java|kt|kts|scala|cs|zig|swift|rb|ex|exs|php)):(?P<line>\d+)"
 )
 
 VOLATILE_RE = (

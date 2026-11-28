@@ -1,6 +1,6 @@
 # DST — Deterministic Simulation Testing Skill Pack
 
-A zero-intrusion, cross-language Agent Skill pack for designing, building, auditing, and debugging **Deterministic Simulation Testing (DST)** harnesses across **Rust, Go, TypeScript/JavaScript, and Python** projects.
+A zero-intrusion, cross-language Agent Skill pack for designing, building, auditing, and debugging **Deterministic Simulation Testing (DST)** harnesses across **Rust, Go, TypeScript/JavaScript, Python, C/C++, Java, Kotlin, Scala, C#, Zig, Swift, Ruby, Elixir, and PHP** projects.
 
 It combines **1 orchestrator skill + 4 focused sub-skills** with **4 zero-dependency Python scripts** so mechanical checks stay deterministic and honest while agents focus strictly on architecture, code, and failure judgment.
 
