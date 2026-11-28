@@ -2,12 +2,12 @@
 
 A zero-intrusion, cross-language Agent Skill pack for designing, building, auditing, and debugging **Deterministic Simulation Testing (DST)** harnesses across **Rust, Go, TypeScript/JavaScript, Python, C/C++, Java, Kotlin, Scala, C#, Zig, Swift, Ruby, Elixir, and PHP** projects.
 
-It combines **1 orchestrator skill + 4 focused sub-skills** with **4 zero-dependency Python scripts** so mechanical checks stay deterministic and honest while agents focus strictly on architecture, code, and failure judgment.
+It combines **1 orchestrator skill + 5 focused sub-skills** with **4 zero-dependency Python scripts** so mechanical checks stay deterministic and honest while agents focus strictly on architecture, code, and failure judgment.
 
-- **Zero intrusion**: Never drops config files (`.dst.json`, scratch plans, or triage dumps) into target repositories. Keeps revision-pinned `blueprint.md`, `coverage_ledger.jsonl`, and `exclusions.json` in `~/.local/state/dst/<repo>-<hash>/` and disposable outputs strictly in `$TMPDIR`.
+- **Zero intrusion (sandbox-safe external storage)**: Never drops config files (`.dst.json`, scratch plans, or triage dumps) into target repositories and never writes under `~/.local` by default. Keeps revision-pinned `blueprint.md`, `coverage_ledger.jsonl`, and `exclusions.json` in `<tempdir>/dst-state/<repo>-<hash>/` (override via `DST_STATE_DIR` for custom durable storage) and disposable outputs in `<tempdir>/dst-tmp-<repo>-<hash>/`.
 - **History-driven**: Mines recent production-code bugfix commits (stripping docs, assets, lockfiles, and test-only commits) into explicit `coverage_ledger.jsonl` seed rows so DST targets real failure modes and never silently drops them.
-- **Anti-theater verification**: Uses mechanically sized read-only independent reviewer(s) (`preflight` Tier S/M/L), centralized mechanical gates (`imports`, `determinism`, `telemetry`, isolated worktree + compile-checked `sabotage`), and deterministic `reconcile` finalization to prove the simulation drives real production logic.
-- **Harness-vs-production triage**: Automates 3x repeatability checks, shrinking, and context packaging to distinguish nondeterminism leaks, unfaithful fakes, over-strict oracles, and real business-logic bugs.
+- **Anti-theater verification**: Uses mechanically sized read-only independent reviewer(s) (`preflight` Tier S/M/L), centralized mechanical gates (`imports`, `determinism`, `telemetry`, isolated worktree + compile-checked `sabotage`), and deterministic `reconcile` finalization (with a bounded 2-round repair loop) to prove the simulation drives real production logic.
+- **Read-only triage & contract-verified remediation**: `dst-triage` stays strictly read-only (parallel-safe across multiple failing seeds) to separate nondeterminism leaks, unfaithful fakes, over-strict oracles, and real business-logic bugs; `dst-fix` enforces a Patch Contract, anti-weakening sabotage proofs, sibling/chaos verification, and regression corpus lock-in (requiring explicit approval before patching confirmed `PROD_BUG` logic).
 
 ## Install
 
@@ -37,7 +37,8 @@ npx skills add /Users/jjy/Workspace/dst --list
 | `dst-mine` | Read-only Recon (2 parallel agents) | Scan nondeterminism leaks + mine recent production bugfixes into a compact blueprint |
 | `dst-build` | Implementation | Build seams, real-logic harness, oracles, per-instance failpoints, chaos, and shrinker in 4 waves |
 | `dst-verify` | Dynamically Sized Read-Only Auditors + Mechanical Finalizer | Mechanically sizes Tier S/M/L read-only reviewer(s) across (1) real-logic wiring, (2) fault-injection realism & sibling ops, and (3) state/oracle depth, then runs centralized worktree sabotage and `reconcile` |
-| `dst-triage` | Failure Debugger | Triage a failing seed (3x stability, shrink, Fake/Oracle vs production bug verdict, corpus recording) |
+| `dst-triage` | Read-Only Failure Debugger | Strictly read-only diagnosis of failing seeds (3x stability, shrink, Fake/Oracle vs production bug verdict, `change_conditions`, parallel-safe across seeds) |
+| `dst-fix` | Contract-Verified Remediator | Implements minimal repository-native fixes for triaged failures with Patch Contract, anti-weakening sabotage proofs, sibling & fresh-chaos checks, and `corpus/regressions.txt` lock-in |
 
 ## Scripts (Python 3 stdlib only)
 
@@ -60,6 +61,7 @@ Use $dst to design and build deterministic simulation testing for this repositor
 Use $dst-mine to scan nondeterminism leaks and mine recent bugfixes.
 Use $dst-verify to audit whether our simulation actually tests real production logic.
 Use $dst-triage to investigate failing seed 42 in scenario chaos.
+Use $dst-fix to implement and verify the fix for triaged seed 42.
 ```
 
 ## Tests

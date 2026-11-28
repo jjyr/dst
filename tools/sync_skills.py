@@ -62,6 +62,13 @@ SKILL_MANIFEST: dict[str, dict[str, list[str]]] = {
         "scripts": [
             "triage_seed.py",
             "audit_nondeterminism.py",
+        ],
+        "references": ["principles.md"],
+    },
+    "dst-fix": {
+        "scripts": [
+            "triage_seed.py",
+            "audit_nondeterminism.py",
             "verify_dst.py",
         ],
         "references": ["principles.md"],

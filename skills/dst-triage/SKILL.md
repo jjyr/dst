@@ -1,13 +1,13 @@
 ---
 name: dst-triage
-description: Diagnose a failing Deterministic Simulation Testing (DST) seed and determine whether the root cause is a nondeterminism leak, an unfaithful harness/fake, an over-strict oracle, or a real production business-logic bug. Automates 3x repeatability checks, shrinking, $TMPDIR context packaging, change_conditions, and regression corpus recording.
+description: Read-only diagnosis of a failing Deterministic Simulation Testing (DST) seed to determine whether the root cause is a nondeterminism leak, an unfaithful harness/fake, an over-strict oracle, or a real production business-logic bug. Automates 3x repeatability checks, shrinking, $TMPDIR context packaging, and structured handoff with change_conditions to dst-fix.
 ---
 
-# DST Triage — Harness Bug vs Business-Logic Bug
+# DST Triage — Read-Only Failure Diagnosis (Harness vs Business Bug)
 
-Use this skill whenever a DST scenario, chaos seed, or CI soak run fails. Never guess from a raw 60-op log — follow this strict 5-step elimination protocol.
+Use this skill whenever a DST scenario, chaos seed, or CI soak run fails. Never guess from a raw 60-op log — follow this strict **read-only** 3-step elimination protocol.
 
-When **multiple distinct failing seeds** surface at once, dispatch **1 dedicated read-only triage worker per seed** (each writing its own `$TMPDIR` packet) so attention is not diluted across bugs; serialize production fixes afterward.
+**Read-only boundary**: `dst-triage` NEVER edits production code, harness code, or `corpus/regressions.txt`. Because it is strictly read-only, when **multiple distinct failing seeds** surface at once, dispatch **1 dedicated read-only triage worker per seed** (each writing its own `$TMPDIR` packet) so attention is not diluted across bugs; hand off approved fixes serially to **`dst-fix`** afterward.
 
 Read [references/principles.md](references/principles.md) first.
 
@@ -23,13 +23,13 @@ python3 scripts/triage_seed.py --repo <repo> repro \
 
 Check the classification immediately:
 - **`NOT_REPRODUCED`**: Verify exact binary/commit/seed/ops flags. If it fails intermittently on the same seed, treat as `NON_DETERMINISTIC_LEAK`.
-- **`NON_DETERMINISTIC_LEAK`** (3 runs yielded different exit codes or failure fingerprints): **STOP business-logic debugging.** Run `scripts/audit_nondeterminism.py` on the touched files, find the stray wall-clock, unseeded RNG, global static, or map-iteration leak, and fix determinism first.
-- **`DETERMINISTIC_FAILURE`** (3/3 identical failure): Proceed to Steps 2–4 using the shrunk reproduction trace.
+- **`NON_DETERMINISTIC_LEAK`** (3 runs yielded different exit codes or failure fingerprints): **STOP business-logic debugging.** Run `scripts/audit_nondeterminism.py` on the touched files to locate the stray wall-clock, unseeded RNG, global static, or map-iteration leak, and emit a `NON_DETERMINISTIC_LEAK` handoff for `dst-fix`.
+- **`DETERMINISTIC_FAILURE`** (3/3 identical failure): Proceed to Steps 2–3 using the shrunk reproduction trace.
 
 ## Step 2: Fake & Fault Fidelity Audit (Could This Happen in Reality?)
 
 Trace the exact minimal sequence of external events leading up to the failure (network drops/reorders, storage faults, clock jumps, crash points, external API responses) and compare against real OS/protocol/database contracts:
-- **Impossible in real life?** (e.g., fake violated SQLite transaction atomicity, returned a corrupted frame real TLS/TCP rejects, or invented a state the real external service cannot emit) -> Verdict: **`HARNESS_FAKE_BUG`**. Fix the fake to match the real contract and document why.
+- **Impossible in real life?** (e.g., fake violated SQLite transaction atomicity, returned a corrupted frame real TLS/TCP rejects, or invented a state the real external service cannot emit) -> Verdict: **`HARNESS_FAKE_BUG`**. Cite the exact real-world OS/protocol contract the fake violated and hand off to `dst-fix`.
 - **Plausible in real life?** (e.g., `SQLITE_BUSY`, backward NTP clock jump, packet reorder, half-open blackhole, SIGKILL right after remote write before DB commit, stale reconnect racing re-pair) -> Keep going; strong signal of a real production bug!
 
 ## Step 3: Oracle Contract Audit (Real Guarantee vs Implementation Assumption?)
@@ -37,32 +37,16 @@ Trace the exact minimal sequence of external events leading up to the failure (n
 Inspect the failing assertion in the Oracle:
 - **Does it express a real user/system guarantee?** (e.g., monotonic reads, Read-Your-Writes, no duplicate external side effects, no leaked orphan processes, DB foreign-key integrity, zero background dials after auth revocation) -> Verdict: **`PROD_BUG`**.
 - **Does it encode an overly rigid internal assumption?** (e.g., miscounting an intentionally exempted/slot-released resource against a concurrency cap) -> Verdict: **`OVERSTRICT_ORACLE`**.
-  - **Anti-weakening rule**: Before relaxing any Oracle assertion, document the exact domain contract justifying the change AND run a 1-line compiled production sabotage check (`scripts/verify_dst.py sabotage --worktree --patch-file <patch> --build-cmd "<build>" --run-cmd "<dst_cmd>" --expect-pattern "<oracle_regex>"`) to prove the relaxed Oracle still catches real violations!
+  - **Anti-weakening prep**: Document the exact domain contract justifying the narrower assertion AND specify a concrete 1-line compiled production sabotage mutation (target `file:line`, mutation, and expected Oracle regex) so `dst-fix` can prove the relaxed Oracle still catches real invariant violations.
 
-## Step 4: Fix & Verify
+## Triage Output Format (Handoff Contract)
 
-- If **`PROD_BUG`**: Fix the production code, verify the failing seed passes, and verify the full DST gate stays green.
-- If **`HARNESS_FAKE_BUG`** or **`OVERSTRICT_ORACLE`**: Fix the harness/fake/oracle with a clear comment citing the real-world contract, and re-run the seed + full DST gate.
-
-## Step 5: Lock Into Regression Corpus
-
-For every confirmed **`PROD_BUG`** (and any tricky edge-case seed worth keeping), record the seed permanently:
-
-```sh
-python3 scripts/triage_seed.py record \
-  --corpus <path/to/regressions.txt> \
-  --scenario <scenario> \
-  --seed <seed> \
-  --ops <ops> \
-  --note "<concise root cause>"
-```
-
-## Triage Output Format
-
-Always conclude with:
+Always conclude with a compact, self-contained diagnosis ready for user review or `dst-fix`:
 - **Verdict**: one of `PROD_BUG`, `NON_DETERMINISTIC_LEAK`, `HARNESS_FAKE_BUG`, or `OVERSTRICT_ORACLE`
-- **Proof type**: `executed` (3x repro + shrink + fix verification) vs `static-only`
-- **Minimal reproducing sequence** & root-cause `file:line`
+- **Proof type**: `executed` (3x repro + shrink) vs `static-only`
+- **Reproduction metadata**: exact `--run-cmd`, scenario, seed, ops, `$TMPDIR` triage packet path, and minimal shrunk op sequence
+- **Root cause**: exact `file:line` and violated invariant or contract
 - **Evidence** supporting the verdict AND **strongest counterevidence** (why the alternative harness/prod hypothesis was ruled out)
 - **Change conditions** (mandatory for `HARNESS_FAKE_BUG` / `OVERSTRICT_ORACLE`: the exact real-world OS/protocol condition that would flip this verdict to `PROD_BUG`)
-- **Fix summary** & regression corpus status (and any `resolved_questions` if an initial hypothesis was disproved)
+- **Recommended fix boundary**: narrowest candidate fix, sibling operations sharing the same boundary, any unresolved product/API/compatibility decisions, and (for `OVERSTRICT_ORACLE`) the proposed production sabotage probe
+- **Next step**: Route harness verdicts (`NON_DETERMINISTIC_LEAK`, `HARNESS_FAKE_BUG`, `OVERSTRICT_ORACLE`) to **`dst-fix`**; for **`PROD_BUG`**, present the verdict and recommended fix boundary to the user and invoke **`dst-fix`** after approval (unless automatic production fixes were explicitly authorized upfront)

@@ -410,6 +410,37 @@ class VerifyDstTest(unittest.TestCase):
             self.assertEqual(json.loads(sab.stdout)["verdict"], "PASS_BUG_CAUGHT")
             self.assertEqual((repo / "crates" / "engine" / "lib.rs").read_text(encoding="utf-8"), orig)
 
+    def test_state_paths_default_uses_tempdir_not_home_local(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as custom_state:
+            repo = Path(tmp)
+            env_default = {
+                "DST_STATE_DIR": "",
+                "XDG_STATE_HOME": str(Path.home() / ".local" / "state"),
+            }
+            st = run_script(
+                "verify_dst.py", "--repo", str(repo), "--format", "json", "state-paths",
+                env=env_default,
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            data = json.loads(st.stdout)
+            expected_default_root = str(Path(tempfile.gettempdir()) / "dst-state")
+            self.assertTrue(
+                data["persistent_dir"].startswith(expected_default_root),
+                f"expected default persistent_dir under {expected_default_root}, got {data['persistent_dir']}",
+            )
+            self.assertNotIn(".local", Path(data["persistent_dir"]).parts)
+
+            st_custom = run_script(
+                "verify_dst.py", "--repo", str(repo), "--format", "json", "state-paths",
+                env={"DST_STATE_DIR": custom_state},
+            )
+            self.assertEqual(st_custom.returncode, 0, st_custom.stderr)
+            custom_data = json.loads(st_custom.stdout)
+            self.assertTrue(
+                custom_data["persistent_dir"].startswith(str(Path(custom_state) / "dst")),
+                custom_data["persistent_dir"],
+            )
+
     def test_state_paths_staleness_detection(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as state_dir:
             repo = Path(tmp)
@@ -882,7 +913,11 @@ class SkillPackagingTest(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
-        # 2. Every scripts/*.py and references/*.md referenced in each SKILL.md must exist inside that skill dir
+        # 2. Every expected skill exists and every scripts/*.py and references/*.md referenced in each SKILL.md exists inside that skill dir
+        expected_skills = {"dst", "dst-mine", "dst-build", "dst-verify", "dst-triage", "dst-fix"}
+        actual_skills = {p.parent.name for p in (ROOT / "skills").glob("*/SKILL.md")}
+        self.assertEqual(actual_skills, expected_skills)
+
         ref_re = re.compile(r"\b((?:scripts|references)/[A-Za-z0-9_.-]+\.(?:py|md))\b")
         for skill_md in sorted((ROOT / "skills").glob("*/SKILL.md")):
             skill_dir = skill_md.parent

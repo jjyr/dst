@@ -680,13 +680,18 @@ def _check_staleness(root: Path, persistent_dir: Path, head_rev: str | None) -> 
 
 
 def resolve_external_paths(root: Path) -> dict[str, Any]:
-    """Return zero-intrusion persistent and temporary directories strictly outside target repo."""
+    """Return zero-intrusion reusable-state and temporary directories strictly outside target repo.
+
+    Defaults to the platform temporary directory (sandbox-safe, never writes under ~/.local).
+    Set DST_STATE_DIR to opt into a custom durable state root.
+    """
     repo_hash = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:10]
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", root.name).strip("-") or "repo"
-    state_base = os.environ.get("DST_STATE_DIR") or os.environ.get("XDG_STATE_HOME")
-    persistent_root = Path(state_base) / "dst" if state_base else Path.home() / ".local" / "state" / "dst"
+    temp_root = Path(tempfile.gettempdir())
+    state_base = os.environ.get("DST_STATE_DIR")
+    persistent_root = Path(state_base) / "dst" if state_base else temp_root / "dst-state"
     persistent_dir = persistent_root / f"{slug}-{repo_hash}"
-    temp_dir = Path(tempfile.gettempdir()) / f"dst-tmp-{slug}-{repo_hash}"
+    temp_dir = temp_root / f"dst-tmp-{slug}-{repo_hash}"
     head_rev = _git_head_rev(root)
     return {
         "repo": str(root.resolve()),
