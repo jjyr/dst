@@ -171,6 +171,13 @@ class VerifyDstTest(unittest.TestCase):
             g("add", ".")
             g("commit", "-m", "init")
 
+            # 0. state-paths keeps both persistent and temporary storage outside target repo
+            st = run_script("verify_dst.py", "--repo", str(repo), "--format", "json", "state-paths")
+            self.assertEqual(st.returncode, 0, st.stderr)
+            st_data = json.loads(st.stdout)
+            self.assertFalse(st_data["persistent_dir"].startswith(str(repo.resolve())))
+            self.assertFalse(st_data["temporary_dir"].startswith(str(repo.resolve())))
+
             # 1. imports check passes
             imp = run_script("verify_dst.py", "--repo", str(repo), "--format", "json", "imports", "--sim-dir", "crates/sim")
             self.assertEqual(imp.returncode, 0, imp.stderr)

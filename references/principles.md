@@ -1,8 +1,10 @@
 # Core DST Principles & Red Lines
 
-## 1. Zero-Intrusion Workspace Discipline
+## 1. Zero-Intrusion Workspace Discipline (Two-Tier External Storage)
 - Never drop temporary plans, `.dst.json` configs, or triage dumps into a target repository.
-- Keep intermediate artifacts (`dst-blueprint.md`, `triage-packet.md`, double-run reports) strictly inside `$TMPDIR`.
+- Resolve external directories via `python3 scripts/verify_dst.py --repo <repo> state-paths --mkdir`:
+  - **Persistent** (`${DST_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}}/dst/<repo>-<hash>/`): reusable `blueprint.md` and `exclusions.json` (known intentional exclusions / false-positive dismissals). Always treat prior `exclusions.json` entries as **evidence, not authority** — apply an exclusion only if its reason still holds against current source.
+  - **Temporary** (`$TMPDIR/dst-tmp-<repo>-<hash>/`): disposable JSON reports, sabotage logs, and `triage-*.md` packets.
 - The only files committed to a target repository are real production seam refactors, the simulation harness itself, and the permanent regression corpus (e.g. `corpus/regressions.txt`).
 
 ## 2. The 6 Mandatory OS-Boundary Seams
@@ -21,11 +23,13 @@ Never settle for "the simulation did not panic". Check cross-cutting invariants 
 - **Storage & Security Hygiene**: Foreign-key and integrity checks on every database; zero plaintext secrets leaked into snapshots, logs, or outbox files.
 - **Shadow Projection Oracles**: Where UI/query read-models couple to backend snapshots, drive the real projection functions inside the oracle without touching native rendering.
 
-## 4. Honesty & Anti-Theater Gates
+## 4. Honesty, Evidence & Anti-Theater Gates
 - **Same-seed determinism**: Running the same seed twice MUST produce byte-identical canonical state digests.
 - **Armed-vs-Fired**: Any fault or failpoint with `armed > 0 && fired == 0` fails verification.
 - **`never!` negative gate**: Escaped OS subprocesses or blocked seams must stay `== 0`.
 - **Sabotage proof**: Intentionally breaking a real production invariant MUST cause DST to fail.
+- **Executed vs static-only**: Always distinguish executed proof (`run_cmd` / `sabotage` / `determinism`) from static code inspection. Static-only reads never certify that real logic is wired.
+- **Sibling operations & counterevidence**: Whenever a fault seam or oracle guards operation `X`, audit sibling operations sharing that same boundary. Always record both `evidence` and strongest `counterevidence`, keeping ruled-out leads in `resolved_questions` instead of silently dropping them.
 
 ## 5. Clean Testing Boundaries
 Keep DST focused on stateful, concurrent, distributed, crash-recovery, and protocol-coupled logic. Do NOT force pure parsers, codec unit tests, or native OS GUI rendering into the simulation harness.

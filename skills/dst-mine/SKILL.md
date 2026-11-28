@@ -38,9 +38,11 @@ Launch two independent read-only subagents in parallel (or run both tracks clean
 
 ## Deliverable (Save Outside Repo)
 
-Synthesize Tracks A and B into a single concise blueprint (1–2 pages max) saved to `$TMPDIR/dst-<repo-name>/blueprint.md` containing:
+Resolve the external persistent directory first (`python3 scripts/verify_dst.py --repo <repo_path> state-paths --mkdir`). Read `<persistent_dir>/exclusions.json` if present as evidence (only honor an exclusion if its justification still holds against current source).
+
+Synthesize Tracks A and B into a single concise blueprint (1–2 pages max) saved to `<persistent_dir>/blueprint.md` containing:
 1. **Detected language(s) & target core modules** (and explicit non-DST boundaries).
 2. **Required Seam Refactors** (exact file paths for Clock, IdGen/Rng, fail-closed Exec, Network/Storage, global-static removals).
-3. **Priority Dual-Write Failpoints** (exact crash windows + expected recovery behavior).
+3. **Priority Dual-Write Failpoints** (exact crash windows + expected recovery behavior + sibling write endpoints sharing the same boundary).
 4. **Top Historical Bugs -> Mapped Faults, Oracles & Chaos Ops** (citing commit SHAs).
 5. **Recommended Wave 1–4 plan** ready to hand directly to `dst-build`.

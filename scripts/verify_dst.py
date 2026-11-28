@@ -301,11 +301,48 @@ def cmd_sabotage(args: argparse.Namespace) -> int:
     return 0 if caught else 1
 
 
+def resolve_external_paths(root: Path) -> dict[str, str]:
+    """Return zero-intrusion persistent and temporary directories strictly outside target repo."""
+    repo_hash = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:10]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", root.name).strip("-") or "repo"
+    state_base = os.environ.get("DST_STATE_DIR") or os.environ.get("XDG_STATE_HOME")
+    persistent_root = Path(state_base) / "dst" if state_base else Path.home() / ".local" / "state" / "dst"
+    persistent_dir = persistent_root / f"{slug}-{repo_hash}"
+    temp_dir = Path(tempfile.gettempdir()) / f"dst-tmp-{slug}-{repo_hash}"
+    return {
+        "repo": str(root.resolve()),
+        "persistent_dir": str(persistent_dir),
+        "blueprint_path": str(persistent_dir / "blueprint.md"),
+        "exclusions_path": str(persistent_dir / "exclusions.json"),
+        "temporary_dir": str(temp_dir),
+    }
+
+
+def cmd_state_paths(args: argparse.Namespace) -> int:
+    root = args.repo.resolve()
+    paths = resolve_external_paths(root)
+    if args.mkdir:
+        Path(paths["persistent_dir"]).mkdir(parents=True, exist_ok=True)
+        Path(paths["temporary_dir"]).mkdir(parents=True, exist_ok=True)
+    if args.format == "json":
+        print(json.dumps(paths, indent=2))
+    else:
+        print(f"# External DST Storage (`{root.name}`)")
+        print(f"- Persistent dir (reusable blueprint/exclusions): `{paths['persistent_dir']}`")
+        print(f"- Blueprint path: `{paths['blueprint_path']}`")
+        print(f"- Exclusions path: `{paths['exclusions_path']}`")
+        print(f"- Temporary dir (disposable reports/probes): `{paths['temporary_dir']}`")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Target repository path")
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_st = sub.add_parser("state-paths", help="Print external persistent & temporary storage paths outside target repo")
+    p_st.add_argument("--mkdir", action="store_true", help="Create the external directories if missing")
 
     p_imp = sub.add_parser("imports", help="Verify sim_dir genuinely imports/calls production packages")
     p_imp.add_argument("--sim-dir", required=True, help="Relative path to simulation harness directory")
@@ -323,6 +360,8 @@ def main() -> int:
     p_sab.add_argument("--sim-dir", default=None, help="Optional sim directory to reject sim-only mutations")
 
     args = parser.parse_args()
+    if args.command == "state-paths":
+        return cmd_state_paths(args)
     if args.command == "imports":
         return cmd_imports(args)
     if args.command == "determinism":

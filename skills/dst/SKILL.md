@@ -32,6 +32,7 @@ When the user asks to design and build DST from scratch (or retrofit an existing
 
 ## Non-Negotiable Rules
 
-- **Zero intrusion**: Never create `.dst.json`, temporary blueprints, or triage packets inside the target repository. Put all intermediate artifacts in `$TMPDIR`.
-- **Independent verification**: Never let the authoring agent self-certify `dst-verify`.
+- **Zero intrusion (two-tier external storage)**: Never create `.dst.json`, temporary blueprints, or triage packets inside the target repository. Use `scripts/verify_dst.py --repo <repo> state-paths --mkdir` to keep persistent reusable artifacts (`blueprint.md`, `exclusions.json`) in `~/.local/state/dst/<repo>-<hash>/` and disposable run/probe artifacts in `$TMPDIR`.
+- **Zero-bias independent verification**: Never let the authoring agent self-certify `dst-verify`, and never leak builder justifications into the 3 reviewer subagent briefs.
+- **Executed proof over static opinion**: `dst-verify` cannot grant `APPROVED` unless mechanical gates (`imports`, `determinism`, `telemetry`, `sabotage`) were actually executed.
 - **Mechanical honesty**: Use the 4 bundled Python scripts (`scripts/*.py`) rather than eyeballing scans, double-run digests, telemetry counts, or sabotage rollbacks.

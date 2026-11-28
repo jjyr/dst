@@ -57,4 +57,9 @@ python3 scripts/triage_seed.py record \
 
 ## Triage Output Format
 
-Always conclude with an explicit one-line verdict (`PROD_BUG`, `NON_DETERMINISTIC_LEAK`, `HARNESS_FAKE_BUG`, or `OVERSTRICT_ORACLE`), the minimal reproducing sequence, root-cause file:line, fix summary, and corpus status.
+Always conclude with:
+- **Verdict**: one of `PROD_BUG`, `NON_DETERMINISTIC_LEAK`, `HARNESS_FAKE_BUG`, or `OVERSTRICT_ORACLE`
+- **Proof type**: `executed` (3x repro + shrink + fix verification) vs `static-only`
+- **Minimal reproducing sequence** & root-cause `file:line`
+- **Evidence** supporting the verdict AND **strongest counterevidence** (why the alternative harness/prod hypothesis was ruled out)
+- **Fix summary** & regression corpus status (and any `resolved_questions` if an initial hypothesis was disproved)
