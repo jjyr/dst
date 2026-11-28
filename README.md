@@ -4,9 +4,9 @@ A zero-intrusion, cross-language Agent Skill pack for designing, building, audit
 
 It combines **1 orchestrator skill + 4 focused sub-skills** with **4 zero-dependency Python scripts** so mechanical checks stay deterministic and honest while agents focus strictly on architecture, code, and failure judgment.
 
-- **Zero intrusion**: Never drops config files (`.dst.json`, scratch plans, or triage dumps) into target repositories. Auto-detects repo layout and writes temporary packets strictly to `$TMPDIR`.
-- **History-driven**: Mines recent production-code bugfix commits (stripping docs, assets, lockfiles, and test-only commits) so DST targets real failure modes of the codebase rather than generic toy scenarios.
-- **Anti-theater verification**: Uses an independent reviewer subagent plus mechanical import checks, same-seed double-run digest checks, Armed-vs-Fired honesty gates, and auto-reverted production sabotage probes to prove the simulation drives real production logic.
+- **Zero intrusion**: Never drops config files (`.dst.json`, scratch plans, or triage dumps) into target repositories. Keeps revision-pinned `blueprint.md`, `coverage_ledger.jsonl`, and `exclusions.json` in `~/.local/state/dst/<repo>-<hash>/` and disposable outputs strictly in `$TMPDIR`.
+- **History-driven**: Mines recent production-code bugfix commits (stripping docs, assets, lockfiles, and test-only commits) into explicit `coverage_ledger.jsonl` seed rows so DST targets real failure modes and never silently drops them.
+- **Anti-theater verification**: Uses mechanically sized read-only independent reviewer(s) (`preflight` Tier S/M/L), centralized mechanical gates (`imports`, `determinism`, `telemetry`, isolated worktree + compile-checked `sabotage`), and deterministic `reconcile` finalization to prove the simulation drives real production logic.
 - **Harness-vs-production triage**: Automates 3x repeatability checks, shrinking, and context packaging to distinguish nondeterminism leaks, unfaithful fakes, over-strict oracles, and real business-logic bugs.
 
 ## Install
@@ -36,7 +36,7 @@ npx skills add /Users/jjy/Workspace/dst --list
 | `dst` | Orchestrator | End-to-end DST adoption or routing to the right sub-skill |
 | `dst-mine` | Read-only Recon (2 parallel agents) | Scan nondeterminism leaks + mine recent production bugfixes into a compact blueprint |
 | `dst-build` | Implementation | Build seams, real-logic harness, oracles, per-instance failpoints, chaos, and shrinker in 4 waves |
-| `dst-verify` | 3 Parallel Independent Auditors | Deeply audit (1) real-logic wiring + sabotage, (2) fault-injection realism & dual-write placement, and (3) state/oracle invariant depth |
+| `dst-verify` | Dynamically Sized Read-Only Auditors + Mechanical Finalizer | Mechanically sizes Tier S/M/L read-only reviewer(s) across (1) real-logic wiring, (2) fault-injection realism & sibling ops, and (3) state/oracle depth, then runs centralized worktree sabotage and `reconcile` |
 | `dst-triage` | Failure Debugger | Triage a failing seed (3x stability, shrink, Fake/Oracle vs production bug verdict, corpus recording) |
 
 ## Scripts (Python 3 stdlib only)
@@ -45,7 +45,7 @@ Shared scripts live under `scripts/` and are exposed inside each skill directory
 
 - `scripts/audit_nondeterminism.py`: Polyglot scanner for wall-clock calls, unseeded RNG/UUID/map iteration, raw OS exec/network I/O, process-global mutable state, and dual-write crash window candidates.
 - `scripts/mine_bugfixes.py`: Extracts recent bugfix commits touching **production source files only**, filters out non-code noise, scores concurrency/crash/sync signals, and emits code-only diff hunks.
-- `scripts/verify_dst.py`: Mechanical integrity checks (`imports`, `determinism`, `telemetry`, `sabotage` with automatic rollback).
+- `scripts/verify_dst.py`: Mechanical integrity & orchestration gates (`state-paths` with drift checks, `preflight` dynamic tier sizing, `imports`, `determinism`, `telemetry`, isolated worktree + compile-checked `sabotage`, `ledger` seed closure, and `reconcile` deterministic finalizer).
 - `scripts/triage_seed.py`: Mechanical failure pre-triage (`repro` with 3x repeatability + shrink + `$TMPDIR` context packet, and `record` for regression corpus maintenance).
 
 ## Quick Start

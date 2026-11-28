@@ -1,6 +1,6 @@
 ---
 name: dst-build
-description: Implement or expand a Deterministic Simulation Testing (DST) harness in four disciplined waves (seams & determinism lock, real-logic scenarios & universal oracle, dual-write failpoints & honest telemetry, swarm chaos & shrinker). Loads only the matching language guide (Rust, Go, TypeScript, or Python).
+description: Implement or expand a Deterministic Simulation Testing (DST) harness in four disciplined waves (seams & determinism lock, real-logic scenarios & universal oracle, dual-write failpoints & honest telemetry, swarm chaos & shrinker), closing coverage_ledger.jsonl seed rows along the way. Loads only the matching language guide (Rust, Go, TypeScript, or Python).
 ---
 
 # DST Build — Wave-Based Implementation
@@ -12,6 +12,14 @@ Read [references/principles.md](references/principles.md) AND **only the matchin
 - Go -> [references/go.md](references/go.md)
 - TypeScript/JS -> [references/ts.md](references/ts.md)
 - Python -> [references/python.md](references/python.md)
+
+## Pre-Build State Check
+
+Resolve external paths and verify whether `blueprint.md` / `exclusions.json` are fresh against current `HEAD`:
+```sh
+python3 scripts/verify_dst.py --repo <repo> state-paths --mkdir
+```
+If `blueprint.md` is `stale`, refresh changed core files before coding. If `<persistent_dir>/coverage_ledger.jsonl` exists, track each seed row through Waves 1–4 instead of cherry-picking easy items.
 
 ## Four-Wave Implementation Order
 
@@ -32,7 +40,7 @@ Do NOT jump straight to a giant random chaos fuzzer before Waves 1–2 are locke
 2. Write focused deterministic scenarios driving **real production handlers/clients** (never reimplement business logic inside `sim/`).
 
 ### Wave 3: Mined Faults, Dual-Write Failpoints & Honesty Telemetry
-1. Add per-instance `Failpoints` at every confirmed dual-write crash window (external side effect succeeded -> crash before local DB commit -> restart & verify recovery).
+1. Add per-instance `Failpoints` at every confirmed dual-write crash window (external side effect succeeded -> crash before local DB commit -> restart & verify recovery) and cover sibling write endpoints sharing the same boundary.
 2. Add injectable storage (`BUSY`/`IOERR`), network (partition, one-way drop, half-open blackhole past keepalive), and clock skew/backward-jump faults prioritized from `dst-mine`.
 3. Implement **Armed-vs-Fired telemetry** and a **`never!` negative coverage gate** (e.g., `exec.blocked_command == 0`):
    - Any fault with `armed > 0 && fired == 0` MUST fail `--assert-coverage`.
@@ -43,6 +51,14 @@ Do NOT jump straight to a giant random chaos fuzzer before Waves 1–2 are locke
 2. Implement a deterministic **Shrinker** (prefix binary search + bounded delta-debugging) that minimizes any failing seed to a 3–10 step op trace.
 3. Add a permanent regression corpus (`corpus/regressions.txt`, format `<scenario> <seed> [ops] # note`) and wire fast CI gates (`corpus` + focused suite + fixed-seed chaos batch).
 
-## Handoff
+## Ledger Closure & Handoff
 
-When implementation compiles and passes locally, **do not self-certify**. Hand the exact `--sim-dir` and `--run-cmd` to an independent **`dst-verify`** reviewer subagent.
+1. Update every row in `<persistent_dir>/coverage_ledger.jsonl` with its explicit closure status:
+   - `covered` (with `coverage_ref`: exact `path:line`, failpoint name, or scenario name),
+   - `not_applicable` (with concrete source-backed `reason`), or
+   - `deferred` (with concrete precondition/scope `reason`).
+2. Verify ledger hygiene before handoff:
+   ```sh
+   python3 scripts/verify_dst.py --repo <repo> ledger --action check
+   ```
+3. **Do not self-certify**. Hand ONLY the clean repo path, `--sim-dir`, `--build-cmd`, and `--run-cmd` to an independent **`dst-verify`** workflow (no builder rationalizations).

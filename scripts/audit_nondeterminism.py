@@ -248,6 +248,7 @@ def scan_repo(
     scopes: list[str] | None,
     include_tests: bool,
     max_per_category: int,
+    max_dual_writes: int = 100,
 ) -> dict:
     detected = languages if languages else detect_languages(root)
     active_rules = [r for r in RULES if r.language in detected]
@@ -295,18 +296,22 @@ def scan_repo(
             if LOCAL_COMMIT_RE.search(line):
                 commit_hits.append((lineno, line.strip()[:120]))
 
-        # Detect nearby external side-effect + local DB commit within 45 lines
+        # Detect all distinct external side-effects with a nearby local DB commit within 45 lines
         if ext_hits and commit_hits:
-            best_pair: DualWriteCandidate | None = None
+            seen_pairs: set[tuple[int, int]] = set()
             for el, es in ext_hits:
+                closest_commit: tuple[int, int, str] | None = None
                 for cl, cs in commit_hits:
-                    if 0 < abs(cl - el) <= 45:
-                        best_pair = DualWriteCandidate(rel, el, es, cl, cs)
-                        break
-                if best_pair:
-                    break
-            if best_pair:
-                dual_writes.append(best_pair)
+                    dist = abs(cl - el)
+                    if 0 < dist <= 45:
+                        if closest_commit is None or dist < closest_commit[0]:
+                            closest_commit = (dist, cl, cs)
+                if closest_commit is not None:
+                    _, cl, cs = closest_commit
+                    pair_key = (el, cl)
+                    if pair_key not in seen_pairs:
+                        seen_pairs.add(pair_key)
+                        dual_writes.append(DualWriteCandidate(rel, el, es, cl, cs))
 
     by_category: dict[str, list[Finding]] = {}
     for f in findings:
@@ -326,7 +331,7 @@ def scan_repo(
         "total_findings": len(findings),
         "counts_by_category": summary_counts,
         "findings_by_category": truncated_findings,
-        "dual_write_candidates": [asdict(dw) for dw in dual_writes[:30]],
+        "dual_write_candidates": [asdict(dw) for dw in dual_writes[:max_dual_writes]],
         "total_dual_write_candidates": len(dual_writes),
     }
 
@@ -373,6 +378,7 @@ def main() -> int:
     parser.add_argument("--scope", action="append", help="Relative subdirectory or file path(s) to scan")
     parser.add_argument("--include-tests", action="store_true", help="Include test files and Rust #[cfg(test)] blocks")
     parser.add_argument("--max-per-category", type=int, default=25, help="Max findings displayed per category (default: 25)")
+    parser.add_argument("--max-dual-writes", type=int, default=100, help="Max dual-write candidates displayed (default: 100)")
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
     parser.add_argument("--strict-categories", help="Comma-separated categories that must have 0 findings (exit code 1 otherwise)")
     args = parser.parse_args()
@@ -388,6 +394,7 @@ def main() -> int:
         scopes=args.scope,
         include_tests=args.include_tests,
         max_per_category=args.max_per_category,
+        max_dual_writes=args.max_dual_writes,
     )
 
     if args.format == "json":

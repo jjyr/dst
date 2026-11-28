@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Zero-intrusion mechanical verifier for Deterministic Simulation Testing harnesses.
 
-Prevents "simulated theater" via four subcommands:
+Prevents "simulated theater" and enforces mechanical audit contracts via subcommands:
+  - state-paths: print external persistent/temporary dirs + version-drift staleness checks
+  - preflight:   verify environment/baseline and compute dynamic reviewer tier (S/M/L)
   - imports:     prove sim_dir genuinely imports/calls production packages
   - determinism: run the same seed twice and verify byte-identical digests/output
   - telemetry:   enforce 0 vacuous faults (armed>0 && fired==0) and 0 never! hits
-  - sabotage:    assert a temporary prod-code mutation makes DST fail, then ALWAYS revert it
+  - sabotage:    assert a prod-code mutation compiles and makes DST fail (worktree or auto-revert)
+  - ledger:      initialize or verify explicit closure of coverage_ledger.jsonl seed rows
+  - reconcile:   mechanically validate reviewer JSONs, locations, gates, and project final verdict
 """
 
 from __future__ import annotations
@@ -18,9 +22,12 @@ import re
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 SOURCE_EXTS = {".rs", ".go", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", ".py"}
+VALID_DIMENSIONS = ("wiring", "faults", "oracle")
+VALID_LEDGER_STATUSES = {"open", "covered", "not_applicable", "deferred"}
 
 # Volatile timing/duration tokens stripped when comparing stdout if no structured digest is provided
 VOLATILE_PATTERNS = (
@@ -28,6 +35,46 @@ VOLATILE_PATTERNS = (
     re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b"),
     re.compile(r"pid[=:]\s*\d+", re.I),
 )
+
+FAULT_SEAM_RE = re.compile(
+    r"\b(?:failpoint|fault|partition|blackhole|sqlite_busy|ioerr|clock_skew|backward_jump|"
+    r"inject_fault|storage_fault|network_fault|dual_write|half_open)\b",
+    re.I,
+)
+
+LOCATION_RE = re.compile(r"^(?P<path>.+?):(?P<start>\d+)(?:-(?P<end>\d+))?$")
+
+
+def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _git_head_rev(root: Path) -> str | None:
+    proc = _git(root, "rev-parse", "HEAD", check=False)
+    if proc.returncode != 0:
+        return None
+    rev = proc.stdout.strip()
+    return rev or None
+
+
+def _git_dirty_files(root: Path) -> list[str] | None:
+    proc = _git(root, "status", "--porcelain", check=False)
+    if proc.returncode != 0:
+        return None
+    dirty: list[str] = []
+    for line in proc.stdout.splitlines():
+        if len(line) >= 4:
+            dirty.append(line[3:].strip())
+    return dirty
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _discover_prod_packages(root: Path, sim_dir: Path, prod_dirs: list[str] | None) -> list[str]:
@@ -82,6 +129,64 @@ def _discover_prod_packages(root: Path, sim_dir: Path, prod_dirs: list[str] | No
     return sorted(names)
 
 
+def _scan_sim_imports(
+    root: Path,
+    sim_dir: Path,
+    prod_dirs: list[str] | None,
+    min_prod_packages: int = 1,
+) -> dict[str, Any]:
+    prod_pkgs = _discover_prod_packages(root, sim_dir, prod_dirs)
+    escaped = [re.escape(p) for p in prod_pkgs]
+    pkg_re = (
+        re.compile(r"(?:^|[^A-Za-z0-9_])(" + "|".join(escaped) + r")(?:::|/|\.|\"|'|\b)")
+        if escaped
+        else None
+    )
+
+    sim_files = 0
+    sim_lines = 0
+    matched_packages: dict[str, int] = {}
+    files_with_prod_refs = 0
+    fault_seam_hits = 0
+    sim_subdirs: set[str] = set()
+
+    for path in sorted(sim_dir.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in SOURCE_EXTS:
+            continue
+        sim_files += 1
+        rel_in_sim = path.relative_to(sim_dir)
+        if len(rel_in_sim.parts) > 1:
+            sim_subdirs.add(rel_in_sim.parts[0])
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        sim_lines += len(text.splitlines())
+        fault_seam_hits += len(FAULT_SEAM_RE.findall(text))
+        if pkg_re is not None:
+            file_hits = set()
+            for m in pkg_re.finditer(text):
+                pkg = m.group(1)
+                matched_packages[pkg] = matched_packages.get(pkg, 0) + 1
+                file_hits.add(pkg)
+            if file_hits:
+                files_with_prod_refs += 1
+
+    canonical_hits: dict[str, int] = {}
+    for pkg, count in matched_packages.items():
+        key = pkg.replace("_", "-")
+        canonical_hits[key] = canonical_hits.get(key, 0) + count
+
+    return {
+        "sim_dir": str(sim_dir.relative_to(root)),
+        "sim_source_files": sim_files,
+        "sim_source_lines": sim_lines,
+        "sim_subdirs": sorted(sim_subdirs),
+        "fault_seam_hits": fault_seam_hits,
+        "files_referencing_prod": files_with_prod_refs,
+        "prod_packages_discovered": len(prod_pkgs),
+        "prod_packages_referenced": dict(sorted(canonical_hits.items(), key=lambda kv: -kv[1])),
+        "verdict": "PASS" if len(canonical_hits) >= min_prod_packages else "FAIL_LIKELY_THEATER",
+    }
+
+
 def cmd_imports(args: argparse.Namespace) -> int:
     root = args.repo.resolve()
     sim_dir = (root / args.sim_dir).resolve()
@@ -89,55 +194,23 @@ def cmd_imports(args: argparse.Namespace) -> int:
         print(f"Error: sim directory not found: {sim_dir}", file=sys.stderr)
         return 2
 
-    prod_pkgs = _discover_prod_packages(root, sim_dir, args.prod_dir)
-    if not prod_pkgs:
+    result = _scan_sim_imports(root, sim_dir, args.prod_dir, args.min_prod_packages)
+    if result["prod_packages_discovered"] == 0:
         print("Error: could not infer production packages; pass --prod-dir", file=sys.stderr)
         return 2
-
-    escaped = [re.escape(p) for p in prod_pkgs]
-    pkg_re = re.compile(r"(?:^|[^A-Za-z0-9_])(" + "|".join(escaped) + r")(?:::|/|\.|\"|'|\b)")
-
-    sim_files = 0
-    sim_lines = 0
-    matched_packages: dict[str, int] = {}
-    files_with_prod_refs = 0
-
-    for path in sorted(sim_dir.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in SOURCE_EXTS:
-            continue
-        sim_files += 1
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        sim_lines += len(text.splitlines())
-        file_hits = set()
-        for m in pkg_re.finditer(text):
-            pkg = m.group(1)
-            matched_packages[pkg] = matched_packages.get(pkg, 0) + 1
-            file_hits.add(pkg)
-        if file_hits:
-            files_with_prod_refs += 1
-
-    # Collapse hyphen/underscore aliases for readable summary
-    canonical_hits: dict[str, int] = {}
-    for pkg, count in matched_packages.items():
-        key = pkg.replace("_", "-")
-        canonical_hits[key] = canonical_hits.get(key, 0) + count
-
-    result = {
-        "sim_dir": str(sim_dir.relative_to(root)),
-        "sim_source_files": sim_files,
-        "sim_source_lines": sim_lines,
-        "files_referencing_prod": files_with_prod_refs,
-        "prod_packages_referenced": dict(sorted(canonical_hits.items(), key=lambda kv: -kv[1])),
-        "verdict": "PASS" if len(canonical_hits) >= args.min_prod_packages else "FAIL_LIKELY_THEATER",
-    }
 
     if args.format == "json":
         print(json.dumps(result, indent=2))
     else:
         print(f"# DST Real-Logic Import Audit (`{result['sim_dir']}`)")
-        print(f"- Sim source files: `{sim_files}` (`{sim_lines}` lines)")
-        print(f"- Files referencing production packages: `{files_with_prod_refs}/{sim_files}`")
-        print(f"- Distinct production packages referenced: `{len(canonical_hits)}` (min required: `{args.min_prod_packages}`)")
+        print(f"- Sim source files: `{result['sim_source_files']}` (`{result['sim_source_lines']}` lines)")
+        print(
+            f"- Files referencing production packages: `{result['files_referencing_prod']}/{result['sim_source_files']}`"
+        )
+        print(
+            f"- Distinct production packages referenced: `{len(result['prod_packages_referenced'])}` "
+            f"(min required: `{args.min_prod_packages}`)"
+        )
         for pkg, count in list(result["prod_packages_referenced"].items())[:20]:
             print(f"  - `{pkg}`: {count} references")
         print(f"- Verdict: **{result['verdict']}**")
@@ -152,7 +225,7 @@ def _normalize_output(text: str) -> str:
     return cleaned
 
 
-def _strip_volatile_json(obj):
+def _strip_volatile_json(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {
             k: _strip_volatile_json(v)
@@ -168,11 +241,22 @@ def cmd_determinism(args: argparse.Namespace) -> int:
     root = args.repo.resolve()
     with tempfile.TemporaryDirectory(prefix="dst-det-") as tmp:
         tmp_path = Path(tmp)
-        runs: list[dict] = []
+        runs: list[dict[str, Any]] = []
         for idx in (1, 2):
             report_path = tmp_path / f"run-{idx}.json"
             cmd = args.run_cmd.replace("{report}", str(report_path))
-            proc = subprocess.run(cmd, shell=True, cwd=str(root), capture_output=True, text=True)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=args.timeout,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"Determinism run #{idx} timed out after {args.timeout}s", file=sys.stderr)
+                return 1
             if proc.returncode != 0:
                 print(f"Determinism run #{idx} failed with exit code {proc.returncode}:", file=sys.stderr)
                 print(proc.stderr[-2000:] or proc.stdout[-2000:], file=sys.stderr)
@@ -197,7 +281,7 @@ def cmd_determinism(args: argparse.Namespace) -> int:
         if args.format == "json":
             print(json.dumps(summary, indent=2))
         else:
-            print(f"# Determinism Double-Run Check")
+            print("# Determinism Double-Run Check")
             print(f"- Comparison source: `{summary['source']}`")
             print(f"- Run 1 SHA-256: `{summary['run1_digest'][:16]}`")
             print(f"- Run 2 SHA-256: `{summary['run2_digest'][:16]}`")
@@ -214,11 +298,10 @@ def cmd_determinism(args: argparse.Namespace) -> int:
 
 def cmd_telemetry(args: argparse.Namespace) -> int:
     data = json.loads(Path(args.report_json).read_text(encoding="utf-8"))
-    vacuous: list[dict] = []
-    never_hits: list[dict] = []
+    vacuous: list[dict[str, Any]] = []
+    never_hits: list[dict[str, Any]] = []
 
-    # Support flexible JSON report shapes (dict or list of fault records)
-    def walk(node, path=""):
+    def walk(node: Any, path: str = "") -> None:
         if isinstance(node, dict):
             if "armed" in node and "fired" in node and isinstance(node["armed"], int) and isinstance(node["fired"], int):
                 if node["armed"] > 0 and node["fired"] == 0:
@@ -258,50 +341,269 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _run_sabotage_checks(
+    work_dir: Path,
+    run_cmd: str,
+    build_cmd: str | None,
+    expect_pattern: str | None,
+    timeout: int,
+) -> tuple[str, int, int | None, bool, str]:
+    """Execute optional build check + DST run check under mutation."""
+    build_exit: int | None = None
+    if build_cmd:
+        try:
+            bproc = subprocess.run(
+                build_cmd,
+                shell=True,
+                cwd=str(work_dir),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return "ERROR_SABOTAGE_BUILD_TIMEOUT", -1, -1, False, "build timed out"
+        build_exit = bproc.returncode
+        if bproc.returncode != 0:
+            excerpt = (bproc.stderr or bproc.stdout)[-1000:]
+            return "ERROR_SABOTAGE_DID_NOT_COMPILE", -1, build_exit, False, excerpt
+
+    try:
+        proc = subprocess.run(
+            run_cmd,
+            shell=True,
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return "ERROR_SABOTAGE_RUN_TIMEOUT", -1, build_exit, False, "run timed out"
+
+    combined = (proc.stderr + "\n" + proc.stdout).strip()
+    if proc.returncode == 0:
+        return "FAIL_THEATER_MUTATION_MISSED", proc.returncode, build_exit, False, combined[-1000:]
+
+    if expect_pattern:
+        matched = bool(re.search(expect_pattern, combined, re.I))
+        if not matched:
+            return "FAIL_UNEXPECTED_FAILURE_MODE", proc.returncode, build_exit, False, combined[-1000:]
+        return "PASS_BUG_CAUGHT", proc.returncode, build_exit, True, combined[-1000:]
+
+    return "PASS_BUG_CAUGHT", proc.returncode, build_exit, True, combined[-1000:]
+
+
 def cmd_sabotage(args: argparse.Namespace) -> int:
     root = args.repo.resolve()
-    diff_files = subprocess.run(
-        ["git", "-C", str(root), "diff", "--name-only"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.splitlines()
-    modified = [f.strip() for f in diff_files if f.strip()]
+    sim_prefix = (args.sim_dir.strip("/") + "/") if args.sim_dir else None
+
+    if args.worktree:
+        if not args.patch_file:
+            print("Error: --worktree requires --patch-file <diff_path>", file=sys.stderr)
+            return 2
+        patch_path = Path(args.patch_file).resolve()
+        if not patch_path.is_file():
+            print(f"Error: patch file not found: {patch_path}", file=sys.stderr)
+            return 2
+
+        wt_root = Path(tempfile.mkdtemp(prefix="dst-sabotage-wt-"))
+        wt_dir = wt_root / "repo"
+        wt_added = False
+        try:
+            _git(root, "worktree", "add", "--detach", str(wt_dir), "HEAD")
+            wt_added = True
+            apply_proc = _git(wt_dir, "apply", "--whitespace=nowarn", str(patch_path), check=False)
+            if apply_proc.returncode != 0:
+                print(f"Error: git apply failed in isolated worktree: {apply_proc.stderr.strip()}", file=sys.stderr)
+                return 2
+            modified = [f.strip() for f in _git(wt_dir, "diff", "--name-only").stdout.splitlines() if f.strip()]
+            if not modified:
+                print("Error: patch file produced no file modifications.", file=sys.stderr)
+                return 2
+            if sim_prefix and all(f.startswith(sim_prefix) for f in modified):
+                print("Error: sabotage mutation only modified files inside sim_dir; mutate real production code instead.", file=sys.stderr)
+                return 2
+
+            verdict, run_exit, build_exit, pattern_ok, excerpt = _run_sabotage_checks(
+                wt_dir, args.run_cmd, args.build_cmd, args.expect_pattern, args.timeout
+            )
+        finally:
+            if wt_added:
+                _git(root, "worktree", "remove", "--force", str(wt_dir), check=False)
+            try:
+                wt_root.rmdir()
+            except OSError:
+                pass
+
+        result = {
+            "mode": "isolated-worktree",
+            "mutated_files": modified,
+            "reverted": True,
+            "main_worktree_untouched": True,
+            "build_exit_code": build_exit,
+            "sim_exit_code": run_exit,
+            "expect_pattern_matched": pattern_ok if args.expect_pattern else None,
+            "verdict": verdict,
+        }
+        if args.format == "json":
+            print(json.dumps(result, indent=2))
+        else:
+            print("# Sabotage / Mutation Probe (Isolated Worktree)")
+            print(f"- Mutated production files: {', '.join(f'`{f}`' for f in modified)}")
+            print("- Main worktree untouched: `true`")
+            if build_exit is not None:
+                print(f"- Build exit code under mutation: `{build_exit}` (0 expected)")
+            print(f"- DST exit code under mutation: `{run_exit}` (non-zero expected)")
+            print(f"- Verdict: **{verdict}**")
+            if verdict != "PASS_BUG_CAUGHT" and excerpt:
+                print(f"- Output excerpt:\n```text\n{excerpt}\n```")
+        if verdict == "PASS_BUG_CAUGHT":
+            return 0
+        if verdict.startswith("ERROR_"):
+            return 2
+        return 1
+
+    # In-place mode (backward compatible, hardened with --target-file / --build-cmd / --expect-pattern)
+    modified = [f.strip() for f in _git(root, "diff", "--name-only").stdout.splitlines() if f.strip()]
     if not modified:
         print("Error: no unstaged production mutation found in `git diff`. Apply a 1-line sabotage mutation first.", file=sys.stderr)
         return 2
 
-    if args.sim_dir:
-        sim_prefix = args.sim_dir.strip("/") + "/"
-        if all(f.startswith(sim_prefix) for f in modified):
-            print("Error: sabotage mutation only modified files inside sim_dir; mutate real production code instead.", file=sys.stderr)
+    if args.target_file:
+        allowed = {f.strip().lstrip("./") for f in args.target_file}
+        unexpected = [f for f in modified if f not in allowed]
+        if unexpected:
+            print(
+                f"Error: unrelated dirty files present ({', '.join(unexpected)}); clean worktree or use --worktree --patch-file.",
+                file=sys.stderr,
+            )
             return 2
 
+    if sim_prefix and all(f.startswith(sim_prefix) for f in modified):
+        print("Error: sabotage mutation only modified files inside sim_dir; mutate real production code instead.", file=sys.stderr)
+        return 2
+
     try:
-        proc = subprocess.run(args.run_cmd, shell=True, cwd=str(root), capture_output=True, text=True)
-        caught = proc.returncode != 0
+        verdict, run_exit, build_exit, pattern_ok, excerpt = _run_sabotage_checks(
+            root, args.run_cmd, args.build_cmd, args.expect_pattern, args.timeout
+        )
     finally:
-        # Always restore sabotaged files so no broken probe can ever be left behind
-        subprocess.run(["git", "-C", str(root), "checkout", "--", *modified], check=True)
+        _git(root, "checkout", "--", *modified)
 
     result = {
+        "mode": "in-place",
         "mutated_files": modified,
         "reverted": True,
-        "sim_exit_code": proc.returncode,
-        "verdict": "PASS_BUG_CAUGHT" if caught else "FAIL_THEATER_MUTATION_MISSED",
+        "build_exit_code": build_exit,
+        "sim_exit_code": run_exit,
+        "expect_pattern_matched": pattern_ok if args.expect_pattern else None,
+        "verdict": verdict,
     }
     if args.format == "json":
         print(json.dumps(result, indent=2))
     else:
         print("# Sabotage / Mutation Probe")
         print(f"- Mutated production files: {', '.join(f'`{f}`' for f in modified)}")
-        print(f"- Reverted cleanly: `true`")
-        print(f"- DST exit code under mutation: `{proc.returncode}` (non-zero expected)")
-        print(f"- Verdict: **{result['verdict']}**")
-    return 0 if caught else 1
+        print("- Reverted cleanly: `true`")
+        if build_exit is not None:
+            print(f"- Build exit code under mutation: `{build_exit}` (0 expected)")
+        print(f"- DST exit code under mutation: `{run_exit}` (non-zero expected)")
+        print(f"- Verdict: **{verdict}**")
+        if verdict != "PASS_BUG_CAUGHT" and excerpt:
+            print(f"- Output excerpt:\n```text\n{excerpt}\n```")
+
+    if verdict == "PASS_BUG_CAUGHT":
+        return 0
+    if verdict.startswith("ERROR_"):
+        return 2
+    return 1
 
 
-def resolve_external_paths(root: Path) -> dict[str, str]:
+def _check_staleness(root: Path, persistent_dir: Path, head_rev: str | None) -> dict[str, Any]:
+    """Check version drift on persistent blueprint.md, exclusions.json, and coverage_ledger.jsonl."""
+    blueprint_path = persistent_dir / "blueprint.md"
+    exclusions_path = persistent_dir / "exclusions.json"
+    ledger_path = persistent_dir / "coverage_ledger.jsonl"
+
+    # 1. Blueprint staleness
+    bp_status: dict[str, Any] = {"status": "missing"}
+    if blueprint_path.is_file():
+        text = blueprint_path.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r"^\s*(?:-\s*)?Revision:\s*([0-9a-fA-F]{7,40})\b", text, re.M)
+        if not m:
+            bp_status = {"status": "unversioned", "recorded_rev": None, "head_rev": head_rev}
+        else:
+            rec = m.group(1)
+            fresh = bool(head_rev and (head_rev.startswith(rec) or rec.startswith(head_rev)))
+            bp_status = {
+                "status": "fresh" if fresh else "stale",
+                "recorded_rev": rec,
+                "head_rev": head_rev,
+            }
+
+    # 2. Exclusions staleness
+    exc_status: dict[str, Any] = {"status": "missing", "total": 0, "stale_entries": []}
+    if exclusions_path.is_file():
+        try:
+            raw = json.loads(exclusions_path.read_text(encoding="utf-8"))
+            entries = raw if isinstance(raw, list) else raw.get("entries", [])
+        except (ValueError, AttributeError):
+            exc_status = {"status": "malformed", "total": 0, "stale_entries": []}
+        else:
+            stale: list[dict[str, Any]] = []
+            for idx, item in enumerate(entries):
+                if not isinstance(item, dict):
+                    continue
+                reasons: list[str] = []
+                anchored_rev = item.get("anchored_rev")
+                if anchored_rev and head_rev and not (head_rev.startswith(anchored_rev) or anchored_rev.startswith(head_rev)):
+                    reasons.append(f"revision drifted ({anchored_rev[:8]} -> {head_rev[:8]})")
+                rel_file = item.get("file")
+                expected_hash = item.get("file_sha256")
+                if rel_file and expected_hash:
+                    fp = (root / rel_file).resolve()
+                    if not fp.is_file():
+                        reasons.append(f"anchored file missing ({rel_file})")
+                    elif _file_sha256(fp) != expected_hash:
+                        reasons.append(f"file content changed ({rel_file})")
+                if not anchored_rev and not expected_hash:
+                    reasons.append("unversioned exclusion (no anchored_rev or file_sha256)")
+                if reasons:
+                    stale.append({"index": idx, "id": item.get("id") or rel_file or f"entry-{idx}", "reasons": reasons})
+            exc_status = {
+                "status": "stale" if stale else "fresh",
+                "total": len(entries),
+                "stale_entries": stale,
+            }
+
+    # 3. Coverage ledger summary
+    ledger_summary: dict[str, Any] = {"status": "missing", "counts": {}}
+    if ledger_path.is_file():
+        counts = {s: 0 for s in VALID_LEDGER_STATUSES}
+        total = 0
+        for line in ledger_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            st = row.get("status", "open")
+            counts[st] = counts.get(st, 0) + 1
+            total += 1
+        ledger_summary = {
+            "status": "complete" if total > 0 and counts.get("open", 0) == 0 else "open_rows",
+            "total": total,
+            "counts": counts,
+        }
+
+    return {
+        "blueprint": bp_status,
+        "exclusions": exc_status,
+        "coverage_ledger": ledger_summary,
+    }
+
+
+def resolve_external_paths(root: Path) -> dict[str, Any]:
     """Return zero-intrusion persistent and temporary directories strictly outside target repo."""
     repo_hash = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:10]
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", root.name).strip("-") or "repo"
@@ -309,12 +611,16 @@ def resolve_external_paths(root: Path) -> dict[str, str]:
     persistent_root = Path(state_base) / "dst" if state_base else Path.home() / ".local" / "state" / "dst"
     persistent_dir = persistent_root / f"{slug}-{repo_hash}"
     temp_dir = Path(tempfile.gettempdir()) / f"dst-tmp-{slug}-{repo_hash}"
+    head_rev = _git_head_rev(root)
     return {
         "repo": str(root.resolve()),
+        "head_rev": head_rev,
         "persistent_dir": str(persistent_dir),
         "blueprint_path": str(persistent_dir / "blueprint.md"),
         "exclusions_path": str(persistent_dir / "exclusions.json"),
+        "coverage_ledger_path": str(persistent_dir / "coverage_ledger.jsonl"),
         "temporary_dir": str(temp_dir),
+        "staleness": _check_staleness(root, persistent_dir, head_rev),
     }
 
 
@@ -328,11 +634,784 @@ def cmd_state_paths(args: argparse.Namespace) -> int:
         print(json.dumps(paths, indent=2))
     else:
         print(f"# External DST Storage (`{root.name}`)")
-        print(f"- Persistent dir (reusable blueprint/exclusions): `{paths['persistent_dir']}`")
-        print(f"- Blueprint path: `{paths['blueprint_path']}`")
-        print(f"- Exclusions path: `{paths['exclusions_path']}`")
+        if paths["head_rev"]:
+            print(f"- Current HEAD revision: `{paths['head_rev'][:12]}`")
+        print(f"- Persistent dir (reusable blueprint/exclusions/ledger): `{paths['persistent_dir']}`")
+        print(f"- Blueprint path: `{paths['blueprint_path']}` (status: `{paths['staleness']['blueprint']['status']}`)")
+        print(f"- Exclusions path: `{paths['exclusions_path']}` (status: `{paths['staleness']['exclusions']['status']}`)")
+        print(f"- Coverage ledger path: `{paths['coverage_ledger_path']}` (status: `{paths['staleness']['coverage_ledger']['status']}`)")
         print(f"- Temporary dir (disposable reports/probes): `{paths['temporary_dir']}`")
     return 0
+
+
+def _build_dynamic_review_plan(
+    inventory: dict[str, Any],
+    usable_slots: int,
+    scope_mode: str,
+    open_ledger_rows: int,
+) -> dict[str, Any]:
+    """Deterministically size reviewer count & sharding while keeping all 3 dimensions mandatory."""
+    sim_files = inventory["sim_source_files"]
+    sim_lines = inventory["sim_source_lines"]
+    prod_pkgs = list(inventory["prod_packages_referenced"].keys())
+    has_fault_seams = inventory["fault_seam_hits"] > 0
+
+    if scope_mode == "incremental" or (
+        sim_files <= 6 and sim_lines <= 1200 and len(prod_pkgs) <= 2 and open_ledger_rows <= 15
+    ):
+        workers = [
+            {
+                "id": "reviewer-all",
+                "role": "Combined Zero-Bias Auditor (Wiring + Faults + Oracle)",
+                "dimensions": ["wiring", "faults", "oracle"],
+                "scope": inventory["sim_dir"],
+                "read_only": True,
+            }
+        ]
+        return {
+            "tier": "S",
+            "rationale": f"Small/focused harness ({sim_files} files, {sim_lines} lines, {len(prod_pkgs)} prod pkgs); 1 fresh zero-bias reviewer avoids 3x redundant reads.",
+            "max_concurrent_workers": 1,
+            "workers": workers,
+            "centralized_tail": ["imports", "determinism", "telemetry", "sabotage", "reconcile"],
+        }
+
+    if sim_files <= 20 and sim_lines <= 4000 and len(prod_pkgs) <= 3:
+        if has_fault_seams:
+            workers = [
+                {
+                    "id": "reviewer-wiring",
+                    "role": "Real-Logic Wiring Auditor",
+                    "dimensions": ["wiring"],
+                    "scope": inventory["sim_dir"],
+                    "read_only": True,
+                },
+                {
+                    "id": "reviewer-faults",
+                    "role": "Fault Injection Depth Auditor",
+                    "dimensions": ["faults"],
+                    "scope": inventory["sim_dir"],
+                    "read_only": True,
+                },
+                {
+                    "id": "reviewer-oracle",
+                    "role": "State & Oracle Depth Auditor",
+                    "dimensions": ["oracle"],
+                    "scope": inventory["sim_dir"],
+                    "read_only": True,
+                },
+            ]
+        else:
+            workers = [
+                {
+                    "id": "reviewer-wiring",
+                    "role": "Real-Logic Wiring Auditor",
+                    "dimensions": ["wiring"],
+                    "scope": inventory["sim_dir"],
+                    "read_only": True,
+                },
+                {
+                    "id": "reviewer-faults-oracle",
+                    "role": "Faults & State/Oracle Auditor",
+                    "dimensions": ["faults", "oracle"],
+                    "scope": inventory["sim_dir"],
+                    "read_only": True,
+                },
+            ]
+        return {
+            "tier": "M",
+            "rationale": (
+                f"Medium harness ({sim_files} files, {sim_lines} lines, {len(prod_pkgs)} prod pkgs); "
+                f"split into {len(workers)} orthogonal read-only dimension reviewers."
+            ),
+            "max_concurrent_workers": min(len(workers), max(1, usable_slots)),
+            "workers": workers,
+            "centralized_tail": ["imports", "determinism", "telemetry", "sabotage", "reconcile"],
+        }
+
+    # Tier L: shard by production package or sim subdir + 1 dedicated cross-cutting Oracle/Determinism worker
+    shard_targets = prod_pkgs if len(prod_pkgs) >= 2 else (inventory["sim_subdirs"] or [inventory["sim_dir"]])
+    workers = []
+    for idx, target in enumerate(shard_targets, start=1):
+        slug = re.sub(r"[^a-z0-9_-]+", "-", target.lower()).strip("-") or f"slice-{idx}"
+        workers.append(
+            {
+                "id": f"shard-{slug}",
+                "role": f"Subsystem Auditor ({target}): Wiring + Faults",
+                "dimensions": ["wiring", "faults"],
+                "scope": target,
+                "read_only": True,
+            }
+        )
+    workers.append(
+        {
+            "id": "reviewer-global-oracle",
+            "role": "Global State, Oracle & Determinism Auditor",
+            "dimensions": ["oracle"],
+            "scope": inventory["sim_dir"],
+            "read_only": True,
+        }
+    )
+    return {
+        "tier": "L",
+        "rationale": (
+            f"Large harness ({sim_files} files, {sim_lines} lines, {len(prod_pkgs)} prod pkgs); "
+            f"sharded into {len(shard_targets)} subsystem workers + 1 global oracle worker (bounded by usable_slots={usable_slots})."
+        ),
+        "max_concurrent_workers": min(len(workers), max(1, usable_slots)),
+        "workers": workers,
+        "centralized_tail": ["imports", "determinism", "telemetry", "sabotage", "reconcile"],
+    }
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    root = args.repo.resolve()
+    sim_dir = (root / args.sim_dir).resolve()
+    if not sim_dir.is_dir():
+        print(f"Error: sim directory not found: {sim_dir}", file=sys.stderr)
+        return 2
+
+    checks: list[dict[str, Any]] = []
+    paths = resolve_external_paths(root)
+    inventory = _scan_sim_imports(root, sim_dir, args.prod_dir, min_prod_packages=1)
+
+    # 1. Subagent availability (fail closed for independent APPROVED certification)
+    subagents_ok = args.subagents_available.lower() == "true"
+    checks.append(
+        {
+            "capability": "independent_reviewer_subagent",
+            "severity": "block",
+            "status": "pass" if subagents_ok else "fail",
+            "reason": (
+                "Fresh independent reviewer subagents available."
+                if subagents_ok
+                else "Subagent delegation unavailable; cannot grant independent APPROVED certification (explicit SELF_AUDIT_ONLY downgrade required)."
+            ),
+        }
+    )
+
+    # 2. Real production package wiring sanity check
+    checks.append(
+        {
+            "capability": "prod_package_imports",
+            "severity": "warn",
+            "status": "pass" if inventory["verdict"] == "PASS" else "fail",
+            "reason": (
+                f"Detected {len(inventory['prod_packages_referenced'])} referenced production package(s)."
+                if inventory["verdict"] == "PASS"
+                else "Zero production package imports detected in sim_dir (likely simulated theater or pass --prod-dir)."
+            ),
+        }
+    )
+
+    # 3. Git working tree cleanliness (protects against sabotage clobbering uncommitted edits)
+    dirty = _git_dirty_files(root)
+    if dirty is None:
+        checks.append(
+            {
+                "capability": "git_worktree_clean",
+                "severity": "warn",
+                "status": "fail",
+                "reason": "Target is not a Git repository; isolated worktree sabotage is unavailable.",
+            }
+        )
+    elif dirty:
+        checks.append(
+            {
+                "capability": "git_worktree_clean",
+                "severity": "warn" if args.use_worktree else "block",
+                "status": "fail",
+                "reason": (
+                    f"Working tree has {len(dirty)} uncommitted file(s): {', '.join(dirty[:5])}. "
+                    + (
+                        "Isolated --worktree sabotage will test committed HEAD without touching local edits."
+                        if args.use_worktree
+                        else "Clean working tree before in-place sabotage, or pass --use-worktree."
+                    )
+                ),
+            }
+        )
+    else:
+        checks.append(
+            {
+                "capability": "git_worktree_clean",
+                "severity": "block",
+                "status": "pass",
+                "reason": "Git working tree is clean.",
+            }
+        )
+
+    # 4. Optional baseline run check
+    if args.run_cmd:
+        try:
+            proc = subprocess.run(
+                args.run_cmd,
+                shell=True,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=args.timeout,
+            )
+            base_ok = proc.returncode == 0
+            reason = (
+                "Baseline --run-cmd passed (exit 0)."
+                if base_ok
+                else f"Baseline --run-cmd failed (exit {proc.returncode}); fix failing baseline before running dst-verify."
+            )
+        except subprocess.TimeoutExpired:
+            base_ok = False
+            reason = f"Baseline --run-cmd timed out after {args.timeout}s."
+        checks.append(
+            {
+                "capability": "baseline_run_passes",
+                "severity": "block",
+                "status": "pass" if base_ok else "fail",
+                "reason": reason,
+            }
+        )
+
+    # 5. Staleness advisory
+    stale_bp = paths["staleness"]["blueprint"]["status"] == "stale"
+    stale_exc = paths["staleness"]["exclusions"]["status"] == "stale"
+    if stale_bp or stale_exc:
+        checks.append(
+            {
+                "capability": "persistent_state_freshness",
+                "severity": "suggest",
+                "status": "fail",
+                "reason": "Persistent blueprint.md or exclusions.json is stale relative to HEAD; re-verify before trusting prior entries.",
+            }
+        )
+
+    open_rows = paths["staleness"]["coverage_ledger"].get("counts", {}).get("open", 0)
+    plan = _build_dynamic_review_plan(inventory, args.usable_slots, args.scope_mode, open_rows)
+    blocked = any(c["severity"] == "block" and c["status"] == "fail" for c in checks)
+    status = "blocked" if blocked else "ready"
+
+    result = {
+        "status": status,
+        "repo": str(root),
+        "head_rev": paths["head_rev"],
+        "sim_inventory": inventory,
+        "staleness": paths["staleness"],
+        "checks": checks,
+        "recommended_plan": plan,
+    }
+    if args.format == "json":
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"# DST Verify Preflight (`{root.name}`)")
+        print(f"- Status: **{status.upper()}**")
+        print(f"- Recommended Tier: **`Tier {plan['tier']}`** ({len(plan['workers'])} worker(s), max concurrent `{plan['max_concurrent_workers']}`)")
+        print(f"- Rationale: {plan['rationale']}")
+        print("## Checks")
+        for c in checks:
+            print(f"- [{c['status'].upper()} / {c['severity']}] `{c['capability']}`: {c['reason']}")
+        print("## Worker Assignments (All Read-Only; Sabotage Runs Centrally)")
+        for w in plan["workers"]:
+            print(f"- `{w['id']}` ({', '.join(w['dimensions'])}): {w['role']} [scope: `{w['scope']}`]")
+    return 0 if status == "ready" else 1
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if not path.is_file():
+        return rows
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(f"{path}:{lineno}: invalid JSON: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValueError(f"{path}:{lineno}: expected JSON object")
+        rows.append(obj)
+    return rows
+
+
+def _write_jsonl_atomic(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    content = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows)
+    tmp_path.write_text(content, encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def cmd_ledger(args: argparse.Namespace) -> int:
+    root = args.repo.resolve()
+    paths = resolve_external_paths(root)
+    ledger_path = Path(args.ledger).resolve() if args.ledger else Path(paths["coverage_ledger_path"])
+    head_rev = paths["head_rev"]
+
+    if args.action == "init":
+        existing_rows = _read_jsonl(ledger_path)
+        by_id: dict[str, dict[str, Any]] = {r["row_id"]: r for r in existing_rows if "row_id" in r}
+        added = 0
+
+        if args.audit_json:
+            audit = json.loads(Path(args.audit_json).read_text(encoding="utf-8"))
+            for dw in audit.get("dual_write_candidates", []):
+                key = f"dw:{dw['file']}:{dw['external_line']}:{dw['commit_line']}"
+                rid = "dw-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+                if rid not in by_id:
+                    by_id[rid] = {
+                        "row_id": rid,
+                        "kind": "dual_write",
+                        "source_ref": f"{dw['file']}:{dw['external_line']}-{dw['commit_line']}",
+                        "summary": f"Dual-write window: {dw['external_snippet']} -> {dw['commit_snippet']}",
+                        "anchored_rev": head_rev,
+                        "status": "open",
+                        "coverage_ref": None,
+                        "reason": None,
+                    }
+                    added += 1
+            for cat, items in audit.get("findings_by_category", {}).items():
+                for item in items:
+                    key = f"seam:{item['rule_id']}:{item['file']}:{item['line']}"
+                    rid = "seam-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+                    if rid not in by_id:
+                        by_id[rid] = {
+                            "row_id": rid,
+                            "kind": f"seam.{cat}",
+                            "source_ref": f"{item['file']}:{item['line']}",
+                            "summary": f"{item['rule_id']}: {item['snippet']}",
+                            "anchored_rev": head_rev,
+                            "status": "open",
+                            "coverage_ref": None,
+                            "reason": None,
+                        }
+                        added += 1
+
+        if args.bugfixes_json:
+            bugfixes = json.loads(Path(args.bugfixes_json).read_text(encoding="utf-8"))
+            for c in bugfixes.get("commits", []):
+                if c.get("score", 0) < args.min_bugfix_score:
+                    continue
+                rid = f"bug-{c['sha']}"
+                if rid not in by_id:
+                    by_id[rid] = {
+                        "row_id": rid,
+                        "kind": "bugfix",
+                        "source_ref": c["sha"],
+                        "prod_files": c.get("prod_files", []),
+                        "signals": c.get("signals", []),
+                        "summary": c.get("subject", ""),
+                        "anchored_rev": head_rev,
+                        "status": "open",
+                        "coverage_ref": None,
+                        "reason": None,
+                    }
+                    added += 1
+
+        ordered = [by_id[k] for k in sorted(by_id)]
+        _write_jsonl_atomic(ledger_path, ordered)
+        out = {
+            "action": "init",
+            "ledger_path": str(ledger_path),
+            "total_rows": len(ordered),
+            "added_rows": added,
+            "preserved_rows": len(ordered) - added,
+        }
+        if args.format == "json":
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"# Coverage Ledger Initialized (`{ledger_path}`)")
+            print(f"- Total seed rows: `{out['total_rows']}` (added `{added}`, preserved `{out['preserved_rows']}`)")
+        return 0
+
+    # action == "check"
+    if not ledger_path.is_file():
+        print(f"Error: coverage ledger not found: {ledger_path}", file=sys.stderr)
+        return 2
+    rows = _read_jsonl(ledger_path)
+    counts = {s: 0 for s in VALID_LEDGER_STATUSES}
+    errors: list[str] = []
+    open_ids: list[str] = []
+
+    for idx, row in enumerate(rows, start=1):
+        rid = row.get("row_id") or f"row-{idx}"
+        st = row.get("status")
+        if st not in VALID_LEDGER_STATUSES:
+            errors.append(f"{rid}: invalid status {st!r}")
+            continue
+        counts[st] += 1
+        if st == "open":
+            open_ids.append(rid)
+        elif st == "covered" and not str(row.get("coverage_ref") or "").strip():
+            errors.append(f"{rid}: status='covered' requires non-empty coverage_ref")
+        elif st in ("not_applicable", "deferred") and not str(row.get("reason") or "").strip():
+            errors.append(f"{rid}: status={st!r} requires non-empty reason")
+
+    ok = len(open_ids) == 0 and len(errors) == 0
+    result = {
+        "ledger_path": str(ledger_path),
+        "total_rows": len(rows),
+        "counts": counts,
+        "open_row_ids": open_ids,
+        "errors": errors,
+        "verdict": "PASS" if ok else "FAIL_UNCLOSED_ROWS",
+    }
+    if args.format == "json":
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"# Coverage Ledger Closure Check (`{ledger_path}`)")
+        print(f"- Total rows: `{len(rows)}` | counts: `{counts}`")
+        if open_ids:
+            print(f"- Open rows ({len(open_ids)}): {', '.join(f'`{i}`' for i in open_ids[:20])}")
+        for err in errors:
+            print(f"- Error: {err}")
+        print(f"- Verdict: **{result['verdict']}**")
+    return 0 if ok else 1
+
+
+def _validate_repo_file(root: Path, raw_path: str, line_cache: dict[Path, int]) -> tuple[str | None, int | None, str | None]:
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\0" in raw_path:
+        return None, None, f"invalid path {raw_path!r}"
+    norm = raw_path.strip().replace("\\", "/")
+    pp = PurePosixPath(norm)
+    if pp.is_absolute() or ".." in pp.parts:
+        return None, None, f"path must be repo-relative without traversal: {raw_path!r}"
+    resolved = (root / norm).resolve()
+    try:
+        rel = resolved.relative_to(root).as_posix()
+    except ValueError:
+        return None, None, f"path escapes repository root: {raw_path!r}"
+    if not resolved.is_file():
+        return None, None, f"file does not exist in repository: {raw_path!r}"
+    if resolved not in line_cache:
+        line_cache[resolved] = len(resolved.read_bytes().splitlines())
+    return rel, line_cache[resolved], None
+
+
+def _validate_location(root: Path, loc: str, line_cache: dict[Path, int]) -> tuple[str | None, str | None]:
+    if not isinstance(loc, str) or not loc.strip():
+        return None, "location must be a non-empty 'path:line' string"
+    m = LOCATION_RE.match(loc.strip())
+    if not m:
+        return None, f"location must match 'path:line' or 'path:start-end', got {loc!r}"
+    rel, max_lines, err = _validate_repo_file(root, m.group("path"), line_cache)
+    if err or rel is None or max_lines is None:
+        return None, err
+    start = int(m.group("start"))
+    end = int(m.group("end")) if m.group("end") else start
+    if start < 1 or end < start or end > max_lines:
+        return None, f"line range {start}-{end} out of bounds for {rel} (max {max_lines})"
+    canonical = f"{rel}:{start}" if start == end else f"{rel}:{start}-{end}"
+    return canonical, None
+
+
+def _classify_gate_payload(payload: dict[str, Any]) -> tuple[str, bool, str]:
+    if "prod_packages_referenced" in payload:
+        ok = payload.get("verdict") == "PASS"
+        return "imports", ok, str(payload.get("verdict"))
+    if "run1_digest" in payload and "run2_digest" in payload:
+        ok = payload.get("verdict") == "PASS_DETERMINISTIC"
+        return "determinism", ok, str(payload.get("verdict"))
+    if "vacuous_faults" in payload and "never_gate_violations" in payload:
+        ok = payload.get("verdict") == "PASS"
+        return "telemetry", ok, str(payload.get("verdict"))
+    if "mutated_files" in payload:
+        ok = payload.get("verdict") == "PASS_BUG_CAUGHT"
+        return "sabotage", ok, str(payload.get("verdict"))
+    if "recommended_plan" in payload:
+        ok = payload.get("status") == "ready"
+        return "preflight", ok, str(payload.get("status"))
+    return "unknown", False, "unrecognized gate JSON"
+
+
+def _render_reconcile_markdown(summary: dict[str, Any]) -> str:
+    lines = [
+        f"# DST Verify Reconciled Audit (`{Path(summary['repo']).name}`)",
+        "",
+        f"- Final Verdict: **`{summary['final_verdict']}`**",
+        f"- Passes evaluated: `{summary['passes_evaluated']}` (saturation: `{summary['saturation_status']}`)",
+        f"- Dimensions covered: `{', '.join(summary['dimensions_covered'])}` (missing: `{', '.join(summary['missing_dimensions']) or 'none'}`)",
+        f"- Mechanical gates executed: `{', '.join(sorted(summary['gates'].keys())) or 'none'}` (missing required: `{', '.join(summary['missing_gates']) or 'none'}`)",
+        f"- Blocking findings (deduped): `{len(summary['blocking_findings'])}` | Advisory findings: `{len(summary['advisory_findings'])}`",
+        f"- Contract/validation errors: `{len(summary['contract_errors'])}`",
+        "",
+        "## Reviewer Summary",
+        "| Reviewer | Pass | Dimensions | Proof Type | Files Read | Verdict | Blocking |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in summary["reviewers"]:
+        lines.append(
+            f"| `{r['reviewer']}` | {r['pass']} | {', '.join(r['dimensions'])} | `{r['proof_type']}` | "
+            f"{r['reviewed_files_count']} | `{r['verdict']}` | {r['blocking_count']} |"
+        )
+    lines.append("")
+
+    lines.append("## Mechanical Gates")
+    lines.append("| Gate | Status | Raw Verdict |")
+    lines.append("| --- | --- | --- |")
+    for gname in ("imports", "determinism", "telemetry", "sabotage", "preflight"):
+        if gname in summary["gates"]:
+            g = summary["gates"][gname]
+            lines.append(f"| `{gname}` | `{'PASS' if g['passed'] else 'FAIL'}` | `{g['raw_verdict']}` |")
+    lines.append("")
+
+    if summary["contract_errors"]:
+        lines.append("## Contract & Evidence Errors (Blocking)")
+        for err in summary["contract_errors"]:
+            lines.append(f"- {err}")
+        lines.append("")
+
+    if summary["blocking_findings"]:
+        lines.append("## Blocking Findings (Deduplicated)")
+        for idx, f in enumerate(summary["blocking_findings"], start=1):
+            lines.append(f"{idx}. **{f['title']}** (`{f['location']}`) — reported by {', '.join(f['reviewers'])}")
+            lines.append(f"   - Evidence: {f['evidence']}")
+            if f.get("remediation"):
+                lines.append(f"   - Remediation: {f['remediation']}")
+        lines.append("")
+
+    if summary["advisory_findings"]:
+        lines.append("## Advisory Findings")
+        for idx, f in enumerate(summary["advisory_findings"], start=1):
+            lines.append(f"{idx}. **{f['title']}** (`{f['location']}`) — {f['evidence']}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    root = args.repo.resolve()
+    line_cache: dict[Path, int] = {}
+    contract_errors: list[str] = []
+    required_dims = [d.strip() for d in args.required_dimensions.split(",") if d.strip()]
+    required_gates = [g.strip() for g in args.required_gates.split(",") if g.strip()]
+
+    # 1. Load mechanical gates
+    gates: dict[str, dict[str, Any]] = {}
+    for gpath in args.gate_json or []:
+        p = Path(gpath)
+        if not p.is_file():
+            contract_errors.append(f"gate file not found: {gpath}")
+            continue
+        try:
+            payload = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            contract_errors.append(f"invalid gate JSON {gpath}: {exc}")
+            continue
+        gtype, passed, raw_verdict = _classify_gate_payload(payload)
+        if gtype == "unknown":
+            contract_errors.append(f"unrecognized gate JSON shape: {gpath}")
+            continue
+        # For sabotage (multiple probes possible), require all supplied sabotage gates to pass
+        if gtype in gates:
+            gates[gtype]["passed"] = gates[gtype]["passed"] and passed
+            gates[gtype]["count"] += 1
+            if not passed:
+                gates[gtype]["raw_verdict"] = raw_verdict
+        else:
+            gates[gtype] = {"passed": passed, "raw_verdict": raw_verdict, "count": 1}
+
+    missing_gates = [g for g in required_gates if g not in gates]
+    for g in missing_gates:
+        contract_errors.append(f"missing required executed mechanical gate: {g}")
+    for gname, ginfo in gates.items():
+        if not ginfo["passed"]:
+            contract_errors.append(f"mechanical gate '{gname}' did not pass ({ginfo['raw_verdict']})")
+
+    # 2. Load and mechanically validate reviewer JSONs
+    reviewers_summary: list[dict[str, Any]] = []
+    covered_dims: set[str] = set()
+    dedup_findings: dict[str, dict[str, Any]] = {}
+    new_blocking_by_pass: dict[int, int] = {}
+    passes_seen: set[int] = set()
+
+    if not args.reviewer_json:
+        contract_errors.append("no --reviewer-json files supplied")
+
+    for rpath in args.reviewer_json or []:
+        p = Path(rpath)
+        if not p.is_file():
+            contract_errors.append(f"reviewer JSON not found: {rpath}")
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            contract_errors.append(f"invalid reviewer JSON {rpath}: {exc}")
+            continue
+
+        rname = str(data.get("reviewer") or "").strip()
+        if not rname:
+            contract_errors.append(f"{rpath}: missing 'reviewer' identifier")
+            rname = p.stem
+
+        pass_num = int(data.get("pass", 1))
+        passes_seen.add(pass_num)
+        new_blocking_by_pass.setdefault(pass_num, 0)
+
+        verdict = str(data.get("verdict") or "").upper()
+        if verdict not in ("PASS", "FAIL"):
+            contract_errors.append(f"{rname}: invalid verdict {verdict!r} (expected PASS or FAIL)")
+
+        proof_type = str(data.get("proof_type") or "")
+        if proof_type not in ("executed", "read-only", "static-only"):
+            contract_errors.append(f"{rname}: invalid proof_type {proof_type!r}")
+        if proof_type == "static-only":
+            contract_errors.append(f"{rname}: static-only review cannot grant APPROVED")
+
+        dims = data.get("dimensions_covered")
+        if isinstance(dims, list) and dims:
+            r_dims = [str(d).strip().lower() for d in dims if str(d).strip()]
+        elif rname.lower() in VALID_DIMENSIONS:
+            r_dims = [rname.lower()]
+        else:
+            r_dims = []
+            contract_errors.append(f"{rname}: missing 'dimensions_covered' list")
+        covered_dims.update(r_dims)
+
+        reviewed_files = data.get("reviewed_files")
+        if not isinstance(reviewed_files, list) or not reviewed_files:
+            contract_errors.append(f"{rname}: 'reviewed_files' must be a non-empty list of real repository files")
+            reviewed_files = []
+        else:
+            for rf in reviewed_files:
+                _, _, err = _validate_repo_file(root, rf, line_cache)
+                if err:
+                    contract_errors.append(f"{rname}: invalid reviewed_file: {err}")
+
+        findings = data.get("findings")
+        if not isinstance(findings, list):
+            contract_errors.append(f"{rname}: 'findings' must be a list")
+            findings = []
+
+        blocking_count = 0
+        for fidx, f in enumerate(findings):
+            if not isinstance(f, dict):
+                contract_errors.append(f"{rname}: finding[{fidx}] must be an object")
+                continue
+            sev = str(f.get("severity") or "").lower()
+            if sev not in ("blocking", "advisory"):
+                contract_errors.append(f"{rname}: finding[{fidx}] invalid severity {sev!r}")
+                continue
+            title = str(f.get("title") or "").strip()
+            evidence = str(f.get("evidence") or "").strip()
+            loc_raw = str(f.get("location") or "").strip()
+            if not title or not evidence:
+                contract_errors.append(f"{rname}: finding[{fidx}] missing title or evidence")
+            canonical_loc, loc_err = _validate_location(root, loc_raw, line_cache)
+            if loc_err or canonical_loc is None:
+                contract_errors.append(f"{rname}: finding[{fidx}] invalid location: {loc_err}")
+                canonical_loc = loc_raw or "<invalid>"
+
+            if sev == "blocking":
+                blocking_count += 1
+
+            title_slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60]
+            dedup_key = f"{sev}:{canonical_loc}:{title_slug}"
+            if dedup_key not in dedup_findings:
+                dedup_findings[dedup_key] = {
+                    "severity": sev,
+                    "title": title,
+                    "location": canonical_loc,
+                    "evidence": evidence,
+                    "counterevidence": str(f.get("counterevidence") or "").strip(),
+                    "remediation": str(f.get("remediation") or "").strip(),
+                    "first_pass": pass_num,
+                    "reviewers": [rname],
+                }
+                if sev == "blocking":
+                    new_blocking_by_pass[pass_num] = new_blocking_by_pass.get(pass_num, 0) + 1
+            else:
+                if rname not in dedup_findings[dedup_key]["reviewers"]:
+                    dedup_findings[dedup_key]["reviewers"].append(rname)
+
+        if blocking_count > 0 and verdict == "PASS":
+            contract_errors.append(f"{rname}: reported {blocking_count} blocking finding(s) but verdict is PASS")
+        if verdict == "FAIL" and blocking_count == 0:
+            contract_errors.append(f"{rname}: verdict is FAIL but reported 0 blocking findings")
+
+        reviewers_summary.append(
+            {
+                "reviewer": rname,
+                "pass": pass_num,
+                "dimensions": r_dims,
+                "proof_type": proof_type,
+                "reviewed_files_count": len(reviewed_files),
+                "verdict": verdict,
+                "blocking_count": blocking_count,
+            }
+        )
+
+    # 3. Dimension coverage
+    missing_dims = [d for d in required_dims if d not in covered_dims]
+    if missing_dims:
+        contract_errors.append(f"required audit dimension(s) not covered: {', '.join(missing_dims)}")
+
+    # 4. Working tree cleanliness
+    if not args.allow_dirty:
+        dirty = _git_dirty_files(root)
+        if dirty:
+            contract_errors.append(f"working tree is dirty ({len(dirty)} file(s)): {', '.join(dirty[:5])}")
+
+    # 5. Optional coverage ledger closure check
+    if args.ledger:
+        lpath = Path(args.ledger)
+        if not lpath.is_file():
+            contract_errors.append(f"coverage ledger not found: {args.ledger}")
+        else:
+            lrows = _read_jsonl(lpath)
+            open_rows = [r.get("row_id", "?") for r in lrows if r.get("status", "open") == "open"]
+            if open_rows:
+                contract_errors.append(f"coverage ledger has {len(open_rows)} unclosed open row(s): {', '.join(open_rows[:10])}")
+
+    blocking_findings = [f for f in dedup_findings.values() if f["severity"] == "blocking"]
+    advisory_findings = [f for f in dedup_findings.values() if f["severity"] == "advisory"]
+
+    sorted_passes = sorted(passes_seen)
+    if len(sorted_passes) >= 2 and new_blocking_by_pass.get(sorted_passes[-1], 0) == 0:
+        saturation_status = "saturated"
+    elif len(sorted_passes) >= 2:
+        saturation_status = "new_findings_discovered"
+    else:
+        saturation_status = "single_pass"
+
+    any_reviewer_fail = any(r["verdict"] != "PASS" for r in reviewers_summary)
+    approved = (
+        len(contract_errors) == 0
+        and len(blocking_findings) == 0
+        and not any_reviewer_fail
+        and len(reviewers_summary) >= 1
+    )
+    if approved:
+        final_verdict = "APPROVED"
+    elif len(blocking_findings) > 0 or any_reviewer_fail:
+        final_verdict = "CHANGES_REQUESTED"
+    else:
+        final_verdict = "BLOCKED"
+
+    summary = {
+        "repo": str(root),
+        "final_verdict": final_verdict,
+        "passes_evaluated": len(sorted_passes),
+        "new_blocking_by_pass": {str(k): v for k, v in sorted(new_blocking_by_pass.items())},
+        "saturation_status": saturation_status,
+        "dimensions_covered": sorted(covered_dims),
+        "missing_dimensions": missing_dims,
+        "gates": gates,
+        "missing_gates": missing_gates,
+        "reviewers": reviewers_summary,
+        "blocking_findings": blocking_findings,
+        "advisory_findings": advisory_findings,
+        "contract_errors": contract_errors,
+    }
+
+    md = _render_reconcile_markdown(summary)
+    if args.out_md:
+        out_path = Path(args.out_md)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(md, encoding="utf-8")
+
+    if args.format == "json":
+        print(json.dumps(summary, indent=2))
+    else:
+        print(md, end="")
+
+    return 0 if final_verdict == "APPROVED" else 1
 
 
 def main() -> int:
@@ -341,8 +1420,18 @@ def main() -> int:
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_st = sub.add_parser("state-paths", help="Print external persistent & temporary storage paths outside target repo")
+    p_st = sub.add_parser("state-paths", help="Print external persistent & temporary storage paths and staleness status")
     p_st.add_argument("--mkdir", action="store_true", help="Create the external directories if missing")
+
+    p_pre = sub.add_parser("preflight", help="Check environment/baseline and compute dynamic reviewer tier (S/M/L)")
+    p_pre.add_argument("--sim-dir", required=True, help="Relative path to simulation harness directory")
+    p_pre.add_argument("--prod-dir", action="append", help="Optional explicit production package directories")
+    p_pre.add_argument("--run-cmd", default=None, help="Optional baseline DST command to verify passes before auditing")
+    p_pre.add_argument("--usable-slots", type=int, default=3, help="Max concurrent subagent slots supported by host (default: 3)")
+    p_pre.add_argument("--subagents-available", default="true", choices=["true", "false"], help="Whether independent subagent spawning is available")
+    p_pre.add_argument("--scope-mode", default="full", choices=["full", "incremental"], help="Full audit vs focused incremental PR/wave audit")
+    p_pre.add_argument("--use-worktree", action="store_true", help="Plan isolated git worktree sabotage (allows dirty main tree)")
+    p_pre.add_argument("--timeout", type=int, default=300, help="Baseline command timeout in seconds")
 
     p_imp = sub.add_parser("imports", help="Verify sim_dir genuinely imports/calls production packages")
     p_imp.add_argument("--sim-dir", required=True, help="Relative path to simulation harness directory")
@@ -351,17 +1440,42 @@ def main() -> int:
 
     p_det = sub.add_parser("determinism", help="Run same seed twice and verify byte-identical digest/output")
     p_det.add_argument("--run-cmd", required=True, help="Shell command for one fixed seed (optional {report} placeholder)")
+    p_det.add_argument("--timeout", type=int, default=300, help="Timeout per run in seconds")
 
     p_tel = sub.add_parser("telemetry", help="Validate Armed-vs-Fired and never! gates from a JSON report")
     p_tel.add_argument("--report-json", required=True, help="Path to simulation JSON report")
 
-    p_sab = sub.add_parser("sabotage", help="Run DST against current unstaged prod mutation, expect FAIL, and auto-revert")
+    p_sab = sub.add_parser("sabotage", help="Run DST against a prod mutation, verify compile + failure, and revert/clean up")
     p_sab.add_argument("--run-cmd", required=True, help="DST command expected to fail under mutation")
+    p_sab.add_argument("--build-cmd", default=None, help="Optional build-only command expected to SUCCEED before running DST")
+    p_sab.add_argument("--expect-pattern", default=None, help="Optional regex that failure output must match (e.g. Oracle invariant name)")
     p_sab.add_argument("--sim-dir", default=None, help="Optional sim directory to reject sim-only mutations")
+    p_sab.add_argument("--worktree", action="store_true", help="Run mutation inside an isolated temporary git worktree (never touches main worktree)")
+    p_sab.add_argument("--patch-file", default=None, help="Unified diff patch file to apply when using --worktree")
+    p_sab.add_argument("--target-file", action="append", help="Restrict in-place mode to specific relative file(s); refuse if other files are dirty")
+    p_sab.add_argument("--timeout", type=int, default=300, help="Timeout per command in seconds")
+
+    p_led = sub.add_parser("ledger", help="Initialize or verify explicit closure of coverage_ledger.jsonl")
+    p_led.add_argument("--action", choices=["init", "check"], required=True)
+    p_led.add_argument("--ledger", default=None, help="Explicit path to coverage_ledger.jsonl (defaults to external persistent path)")
+    p_led.add_argument("--audit-json", default=None, help="audit_nondeterminism.py --format json output (for init)")
+    p_led.add_argument("--bugfixes-json", default=None, help="mine_bugfixes.py --format json output (for init)")
+    p_led.add_argument("--min-bugfix-score", type=int, default=3, help="Minimum bugfix signal score to seed into ledger (default: 3)")
+
+    p_rec = sub.add_parser("reconcile", help="Mechanically validate reviewer JSONs, locations, gates, and project final verdict")
+    p_rec.add_argument("--reviewer-json", action="append", required=True, help="Path to a reviewer JSON result (repeatable)")
+    p_rec.add_argument("--gate-json", action="append", help="Path to a mechanical gate JSON output (imports/determinism/telemetry/sabotage/preflight)")
+    p_rec.add_argument("--ledger", default=None, help="Optional coverage_ledger.jsonl to enforce 0 open seed rows")
+    p_rec.add_argument("--required-dimensions", default="wiring,faults,oracle", help="Comma-separated dimensions that must be covered")
+    p_rec.add_argument("--required-gates", default="imports,determinism,telemetry,sabotage", help="Comma-separated mechanical gates required for APPROVED")
+    p_rec.add_argument("--allow-dirty", action="store_true", help="Allow uncommitted files in working tree")
+    p_rec.add_argument("--out-md", default=None, help="Optional path to write deterministic Markdown report projection")
 
     args = parser.parse_args()
     if args.command == "state-paths":
         return cmd_state_paths(args)
+    if args.command == "preflight":
+        return cmd_preflight(args)
     if args.command == "imports":
         return cmd_imports(args)
     if args.command == "determinism":
@@ -370,6 +1484,10 @@ def main() -> int:
         return cmd_telemetry(args)
     if args.command == "sabotage":
         return cmd_sabotage(args)
+    if args.command == "ledger":
+        return cmd_ledger(args)
+    if args.command == "reconcile":
+        return cmd_reconcile(args)
     return 2
 
 

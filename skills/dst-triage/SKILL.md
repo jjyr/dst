@@ -1,11 +1,13 @@
 ---
 name: dst-triage
-description: Diagnose a failing Deterministic Simulation Testing (DST) seed and determine whether the root cause is a nondeterminism leak, an unfaithful harness/fake, an over-strict oracle, or a real production business-logic bug. Automates 3x repeatability checks, shrinking, $TMPDIR context packaging, and regression corpus recording.
+description: Diagnose a failing Deterministic Simulation Testing (DST) seed and determine whether the root cause is a nondeterminism leak, an unfaithful harness/fake, an over-strict oracle, or a real production business-logic bug. Automates 3x repeatability checks, shrinking, $TMPDIR context packaging, change_conditions, and regression corpus recording.
 ---
 
 # DST Triage — Harness Bug vs Business-Logic Bug
 
 Use this skill whenever a DST scenario, chaos seed, or CI soak run fails. Never guess from a raw 60-op log — follow this strict 5-step elimination protocol.
+
+When **multiple distinct failing seeds** surface at once, dispatch **1 dedicated read-only triage worker per seed** (each writing its own `$TMPDIR` packet) so attention is not diluted across bugs; serialize production fixes afterward.
 
 Read [references/principles.md](references/principles.md) first.
 
@@ -35,7 +37,7 @@ Trace the exact minimal sequence of external events leading up to the failure (n
 Inspect the failing assertion in the Oracle:
 - **Does it express a real user/system guarantee?** (e.g., monotonic reads, Read-Your-Writes, no duplicate external side effects, no leaked orphan processes, DB foreign-key integrity, zero background dials after auth revocation) -> Verdict: **`PROD_BUG`**.
 - **Does it encode an overly rigid internal assumption?** (e.g., miscounting an intentionally exempted/slot-released resource against a concurrency cap) -> Verdict: **`OVERSTRICT_ORACLE`**.
-  - **Anti-weakening rule**: Before relaxing any Oracle assertion, document the exact domain contract justifying the change AND run a 1-line production sabotage check (`scripts/verify_dst.py sabotage`) to prove the relaxed Oracle still catches real violations!
+  - **Anti-weakening rule**: Before relaxing any Oracle assertion, document the exact domain contract justifying the change AND run a 1-line compiled production sabotage check (`scripts/verify_dst.py sabotage --worktree --patch-file <patch> --build-cmd "<build>" --run-cmd "<dst_cmd>" --expect-pattern "<oracle_regex>"`) to prove the relaxed Oracle still catches real violations!
 
 ## Step 4: Fix & Verify
 
@@ -62,4 +64,5 @@ Always conclude with:
 - **Proof type**: `executed` (3x repro + shrink + fix verification) vs `static-only`
 - **Minimal reproducing sequence** & root-cause `file:line`
 - **Evidence** supporting the verdict AND **strongest counterevidence** (why the alternative harness/prod hypothesis was ruled out)
+- **Change conditions** (mandatory for `HARNESS_FAKE_BUG` / `OVERSTRICT_ORACLE`: the exact real-world OS/protocol condition that would flip this verdict to `PROD_BUG`)
 - **Fix summary** & regression corpus status (and any `resolved_questions` if an initial hypothesis was disproved)
