@@ -383,12 +383,14 @@ class VerifyDstTest(unittest.TestCase):
             self.assertEqual(det.returncode, 0, det.stderr)
             self.assertEqual(json.loads(det.stdout)["verdict"], "PASS_DETERMINISTIC")
 
-            # 3. telemetry check rejects vacuous fault
+            # 3. telemetry check rejects vacuous fault and ignores boolean flags like never_gate_passed: true
             rep = repo / "report.json"
-            rep.write_text(json.dumps({"faults": [{"name": "disk_busy", "armed": 2, "fired": 0}]}), encoding="utf-8")
+            rep.write_text(json.dumps({"coverage": {"never_gate_passed": True}, "faults": [{"name": "disk_busy", "armed": 2, "fired": 0}]}), encoding="utf-8")
             tel = run_script("verify_dst.py", "--format", "json", "telemetry", "--report-json", str(rep))
             self.assertEqual(tel.returncode, 1)
-            self.assertEqual(len(json.loads(tel.stdout)["vacuous_faults"]), 1)
+            tel_data = json.loads(tel.stdout)
+            self.assertEqual(len(tel_data["vacuous_faults"]), 1)
+            self.assertEqual(len(tel_data["never_gate_violations"]), 0)
             rep.unlink()
 
             # 4. sabotage probe expects failure and unconditionally reverts prod file

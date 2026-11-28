@@ -384,11 +384,12 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
                     vacuous.append({"name": node.get("name") or path, "armed": node["armed"], "fired": 0})
             for k, v in node.items():
                 kl = k.lower()
-                if ("never" in kl or "blocked_command" in kl) and isinstance(v, int) and v > 0:
+                is_int = isinstance(v, int) and not isinstance(v, bool)
+                if ("never" in kl or "blocked_command" in kl) and is_int and v > 0:
                     never_hits.append({"name": f"{path}.{k}".lstrip("."), "count": v})
                 elif ("never" in kl) and isinstance(v, dict):
                     for nk, nv in v.items():
-                        if isinstance(nv, int) and nv > 0:
+                        if isinstance(nv, int) and not isinstance(nv, bool) and nv > 0:
                             never_hits.append({"name": nk, "count": nv})
                 else:
                     walk(v, f"{path}.{k}".lstrip("."))
