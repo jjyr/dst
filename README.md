@@ -1,5 +1,7 @@
 # DST — Deterministic Simulation Testing Skill Pack
 
+**English** | [简体中文](README.zh-CN.md)
+
 Build deterministic simulation tests for your project from scratch. The `dst` skill helps you choose what to test, build a harness around your production code, and replay failures by seed.
 
 Supported languages include **Rust, Go, TypeScript/JavaScript, Python, C/C++, Java, Kotlin, Scala, C#, Zig, Swift, Ruby, Elixir, and PHP**.
