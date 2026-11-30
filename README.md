@@ -1,10 +1,12 @@
 # DST — Deterministic Simulation Testing Skill Pack
 
-A zero-intrusion, cross-language Agent Skill pack for designing, building, auditing, and debugging **Deterministic Simulation Testing (DST)** harnesses across **Rust, Go, TypeScript/JavaScript, Python, C/C++, Java, Kotlin, Scala, C#, Zig, Swift, Ruby, Elixir, and PHP** projects.
+Build deterministic simulation tests for your project from scratch. The `dst` skill helps you choose what to test, build a harness around your production code, and replay failures by seed.
+
+Supported languages include **Rust, Go, TypeScript/JavaScript, Python, C/C++, Java, Kotlin, Scala, C#, Zig, Swift, Ruby, Elixir, and PHP**.
 
 It combines **1 orchestrator skill + 5 focused sub-skills** with **4 zero-dependency Python scripts** so mechanical checks stay deterministic and honest while agents focus strictly on architecture, code, and failure judgment.
 
-- **Zero intrusion (sandbox-safe external storage)**: Never drops config files (`.dst.json`, scratch plans, or triage dumps) into target repositories and never writes under `~/.local` by default. Keeps revision-pinned `blueprint.md`, `coverage_ledger.jsonl`, and `exclusions.json` in `<tempdir>/dst-state/<repo>-<hash>/` (override via `DST_STATE_DIR` for custom durable storage) and disposable outputs in `<tempdir>/dst-tmp-<repo>-<hash>/`.
+- **Build DST from scratch**. Start with one production workflow. Use the `dst` skill to bring time and randomness under test control, inject faults, and check that the workflow preserves its invariants.
 - **History-driven**: Mines recent production-code bugfix commits (stripping docs, assets, lockfiles, and test-only commits) into explicit `coverage_ledger.jsonl` seed rows so DST targets real failure modes and never silently drops them.
 - **Anti-theater verification**: Uses mechanically sized read-only independent reviewer(s) (`preflight` Tier S/M/L), centralized mechanical gates (`imports`, `determinism`, `telemetry`, isolated worktree + compile-checked `sabotage`), and deterministic `reconcile` finalization (with a bounded 2-round repair loop) to prove the simulation drives real production logic.
 - **Read-only triage & contract-verified remediation**: `dst-triage` stays strictly read-only (parallel-safe across multiple failing seeds) to separate nondeterminism leaks, unfaithful fakes, over-strict oracles, and real business-logic bugs; `dst-fix` enforces a Patch Contract, anti-weakening sabotage proofs, sibling/chaos verification, and regression corpus lock-in (requiring explicit approval before patching confirmed `PROD_BUG` logic).
@@ -57,11 +59,11 @@ python3 tools/sync_skills.py --check
 ## Quick Start
 
 ```text
-Use $dst to design and build deterministic simulation testing for this repository.
-Use $dst-mine to scan nondeterminism leaks and mine recent bugfixes.
-Use $dst-verify to audit whether our simulation actually tests real production logic.
-Use $dst-triage to investigate failing seed 42 in scenario chaos.
-Use $dst-fix to implement and verify the fix for triaged seed 42.
+Use the dst skill to design and build deterministic simulation testing for this repository.
+Use the dst-mine skill to scan nondeterminism leaks and mine recent bugfixes.
+Use the dst-verify skill to audit whether our simulation actually tests real production logic.
+Use the dst-triage skill to investigate failing seed 42 in scenario chaos.
+Use the dst-fix skill to implement and verify the fix for triaged seed 42.
 ```
 
 ## Tests
