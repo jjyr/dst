@@ -42,6 +42,7 @@ SKILL_MANIFEST: dict[str, dict[str, list[str]]] = {
         ],
         "references": [
             "principles.md",
+            "feedback.md",
             "rust.md",
             "go.md",
             "ts.md",
@@ -56,7 +57,7 @@ SKILL_MANIFEST: dict[str, dict[str, list[str]]] = {
             "verify_dst.py",
             "mine_bugfixes.py",
         ],
-        "references": ["principles.md"],
+        "references": ["principles.md", "feedback.md"],
     },
     "dst-triage": {
         "scripts": [
@@ -72,6 +73,13 @@ SKILL_MANIFEST: dict[str, dict[str, list[str]]] = {
             "verify_dst.py",
         ],
         "references": ["principles.md"],
+    },
+    "dst-feedback": {
+        "scripts": [
+            "verify_dst.py",
+            "triage_seed.py",
+        ],
+        "references": ["principles.md", "feedback.md"],
     },
 }
 

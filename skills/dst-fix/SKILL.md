@@ -84,6 +84,8 @@ python3 scripts/triage_seed.py record \
   --note "<concise root cause>"
 ```
 
+If fixing the failure also exposed a **missing general fault class, sibling boundary, or Swarm dimension** that random seeds cannot yet explore, hand that generalization gap off to **`dst-feedback`** (otherwise `corpus/regressions.txt` + fresh chaos completes remediation).
+
 ## Outcome & Output Contract
 
 Always conclude with:

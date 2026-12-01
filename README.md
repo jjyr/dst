@@ -6,12 +6,13 @@ Build deterministic simulation tests for your project from scratch. The `dst` sk
 
 Supported languages include **Rust, Go, TypeScript/JavaScript, Python, C/C++, Java, Kotlin, Scala, C#, Zig, Swift, Ruby, Elixir, and PHP**.
 
-It combines **1 orchestrator skill + 5 focused sub-skills** with **4 zero-dependency Python scripts** so mechanical checks stay deterministic and honest while agents focus strictly on architecture, code, and failure judgment.
+It combines **1 orchestrator skill + 6 focused sub-skills** with **4 zero-dependency Python scripts** so mechanical checks stay deterministic and honest while agents focus strictly on architecture, code, and failure judgment.
 
 - **Build DST from scratch**. Start with one production workflow. Use the `dst` skill to bring time and randomness under test control, inject faults, and check that the workflow preserves its invariants.
 - **History-driven**: Mines recent production-code bugfix commits (stripping docs, assets, lockfiles, and test-only commits) into explicit `coverage_ledger.jsonl` seed rows so DST targets real failure modes and never silently drops them.
 - **Anti-theater verification**: Uses mechanically sized read-only independent reviewer(s) (`preflight` Tier S/M/L), centralized mechanical gates (`imports`, `determinism`, `telemetry`, isolated worktree + compile-checked `sabotage`), and deterministic `reconcile` finalization (with a bounded 2-round repair loop) to prove the simulation drives real production logic.
 - **Read-only triage & contract-verified remediation**: `dst-triage` stays strictly read-only (parallel-safe across multiple failing seeds) to separate nondeterminism leaks, unfaithful fakes, over-strict oracles, and real business-logic bugs; `dst-fix` enforces a Patch Contract, anti-weakening sabotage proofs, sibling/chaos verification, and regression corpus lock-in (requiring explicit approval before patching confirmed `PROD_BUG` logic).
+- **Bug-to-Swarm generalization**: `dst-feedback` turns bugs found in external code review, PR review, production incidents, or user reports into reusable failpoints, chaos ops, and global invariants wired directly into the random-seed Swarm loop (with `sabotage` red-green proof and batch `telemetry` checks) so random seeds naturally combine new and existing error paths.
 
 ## Install
 
@@ -43,6 +44,7 @@ npx skills add /Users/jjy/Workspace/dst --list
 | `dst-verify` | Dynamically Sized Read-Only Auditors + Mechanical Finalizer | Mechanically sizes Tier S/M/L read-only reviewer(s) across (1) real-logic wiring, (2) fault-injection realism & sibling ops, and (3) state/oracle depth, then runs centralized worktree sabotage and `reconcile` |
 | `dst-triage` | Read-Only Failure Debugger | Strictly read-only diagnosis of failing seeds (3x stability, shrink, Fake/Oracle vs production bug verdict, `change_conditions`, parallel-safe across seeds) |
 | `dst-fix` | Contract-Verified Remediator | Implements minimal repository-native fixes for triaged failures with Patch Contract, anti-weakening sabotage proofs, sibling & fresh-chaos checks, and `corpus/regressions.txt` lock-in |
+| `dst-feedback` | Bug-to-Swarm Generalizer | Turns external code review defects, incidents, and user bugs into generalized failpoints, chaos ops, and invariants integrated into random-seed Swarm chaos (with `sabotage` proof and batch `telemetry` verification) |
 
 ## Scripts (Python 3 stdlib only)
 
@@ -66,6 +68,7 @@ Use the dst-mine skill to scan nondeterminism leaks and mine recent bugfixes.
 Use the dst-verify skill to audit whether our simulation actually tests real production logic.
 Use the dst-triage skill to investigate failing seed 42 in scenario chaos.
 Use the dst-fix skill to implement and verify the fix for triaged seed 42.
+Use the dst-feedback skill to generalize this code review bug into random-seed DST chaos.
 ```
 
 ## Tests

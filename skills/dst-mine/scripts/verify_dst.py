@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -33,6 +34,8 @@ SOURCE_EXTS = {
 }
 VALID_DIMENSIONS = ("wiring", "faults", "oracle")
 VALID_LEDGER_STATUSES = {"open", "covered", "not_applicable", "deferred"}
+FEEDBACK_SOURCES = {"review", "incident", "user_report", "dst_failure"}
+VALID_GAP_TYPES = {"seam", "failpoint", "chaos_op", "oracle", "swarm_weight"}
 
 # Volatile timing/duration tokens stripped when comparing stdout if no structured digest is provided
 VOLATILE_PATTERNS = (
@@ -372,47 +375,205 @@ def cmd_determinism(args: argparse.Namespace) -> int:
         return 0 if same else 1
 
 
-def cmd_telemetry(args: argparse.Namespace) -> int:
-    data = json.loads(Path(args.report_json).read_text(encoding="utf-8"))
-    vacuous: list[dict[str, Any]] = []
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _extract_telemetry_from_node(
+    root_node: Any,
+) -> tuple[dict[str, dict[str, int]], dict[str, int], list[dict[str, Any]]]:
+    """Extract fault counters, oracle check counts, and never! hits from a JSON subtree."""
+    faults: dict[str, dict[str, int]] = {}
+    oracles: dict[str, int] = {}
     never_hits: list[dict[str, Any]] = []
 
-    def walk(node: Any, path: str = "") -> None:
+    def add_fault(name: str, armed: int, fired: int) -> None:
+        entry = faults.setdefault(name, {"armed": 0, "fired": 0})
+        entry["armed"] += armed
+        entry["fired"] += fired
+
+    def add_oracle(name: str, count: int) -> None:
+        oracles[name] = oracles.get(name, 0) + count
+
+    def walk(node: Any, path: str = "", leaf: str = "") -> None:
         if isinstance(node, dict):
-            if "armed" in node and "fired" in node and isinstance(node["armed"], int) and isinstance(node["fired"], int):
-                if node["armed"] > 0 and node["fired"] == 0:
-                    vacuous.append({"name": node.get("name") or path, "armed": node["armed"], "fired": 0})
+            if (
+                "armed" in node
+                and "fired" in node
+                and _is_strict_int(node["armed"])
+                and _is_strict_int(node["fired"])
+            ):
+                fname = str(node.get("name") or leaf or path)
+                add_fault(fname, node["armed"], node["fired"])
+                return
             for k, v in node.items():
                 kl = k.lower()
-                if ("never" in kl or "blocked_command" in kl) and isinstance(v, int) and v > 0:
-                    never_hits.append({"name": f"{path}.{k}".lstrip("."), "count": v})
+                child_path = f"{path}.{k}".lstrip(".")
+                if ("never" in kl or "blocked_command" in kl) and _is_strict_int(v) and v > 0:
+                    never_hits.append({"name": child_path, "count": v})
                 elif ("never" in kl) and isinstance(v, dict):
                     for nk, nv in v.items():
-                        if isinstance(nv, int) and nv > 0:
+                        if _is_strict_int(nv) and nv > 0:
                             never_hits.append({"name": nk, "count": nv})
+                elif kl in ("oracles", "oracle_checks", "invariants") and isinstance(v, dict):
+                    for ok_name, ok_val in v.items():
+                        if _is_strict_int(ok_val):
+                            add_oracle(ok_name, ok_val)
+                        elif isinstance(ok_val, dict):
+                            cnt = ok_val.get("checks", ok_val.get("count", ok_val.get("passed")))
+                            if _is_strict_int(cnt):
+                                add_oracle(ok_name, cnt)
                 else:
-                    walk(v, f"{path}.{k}".lstrip("."))
+                    walk(v, child_path, k)
         elif isinstance(node, list):
             for idx, item in enumerate(node):
-                walk(item, f"{path}[{idx}]")
+                walk(item, f"{path}[{idx}]", leaf)
 
-    walk(data)
-    ok = not vacuous and not never_hits
+    walk(root_node)
+    return faults, oracles, never_hits
+
+
+def _lookup_metric(totals: dict[str, Any], name: str) -> Any | None:
+    if name in totals:
+        return totals[name]
+    suffix = f".{name}"
+    for key, val in totals.items():
+        if key.endswith(suffix):
+            return val
+    return None
+
+
+def cmd_telemetry(args: argparse.Namespace) -> int:
+    data = json.loads(Path(args.report_json).read_text(encoding="utf-8"))
+    batch_items: list[Any] | None = None
+    batch_key: str | None = None
+    if isinstance(data, dict):
+        for candidate in ("seeds", "runs"):
+            if isinstance(data.get(candidate), list) and data[candidate] and all(
+                isinstance(x, dict) for x in data[candidate]
+            ):
+                batch_items = data[candidate]
+                batch_key = candidate
+                break
+
+    fault_totals: dict[str, dict[str, int]] = {}
+    oracle_totals: dict[str, int] = {}
+    never_hits: list[dict[str, Any]] = []
+    co_occurring_by_fault: dict[str, int] = {}
+    multi_fault_seeds = 0
+
+    if batch_items is not None:
+        mode = "batch"
+        seed_count = len(batch_items)
+        # Check any top-level never! / summary fields outside the batch array
+        top_rest = {k: v for k, v in data.items() if k != batch_key}
+        _, top_oracles, top_never = _extract_telemetry_from_node(top_rest)
+        never_hits.extend(top_never)
+        for oname, ocount in top_oracles.items():
+            oracle_totals[oname] = oracle_totals.get(oname, 0) + ocount
+
+        for idx, item in enumerate(batch_items):
+            s_faults, s_oracles, s_never = _extract_telemetry_from_node(item)
+            seed_label = item.get("seed", idx)
+            for nh in s_never:
+                never_hits.append({"name": f"seed[{seed_label}].{nh['name']}", "count": nh["count"]})
+            fired_in_seed: list[str] = []
+            for fname, counts in s_faults.items():
+                agg = fault_totals.setdefault(fname, {"armed": 0, "fired": 0})
+                agg["armed"] += counts["armed"]
+                agg["fired"] += counts["fired"]
+                if counts["fired"] > 0:
+                    fired_in_seed.append(fname)
+            if len(fired_in_seed) >= 2:
+                multi_fault_seeds += 1
+                for fname in fired_in_seed:
+                    co_occurring_by_fault[fname] = co_occurring_by_fault.get(fname, 0) + 1
+            for oname, ocount in s_oracles.items():
+                oracle_totals[oname] = oracle_totals.get(oname, 0) + ocount
+    else:
+        mode = "single"
+        seed_count = 1
+        fault_totals, oracle_totals, never_hits = _extract_telemetry_from_node(data)
+        fired_names = [fname for fname, c in fault_totals.items() if c["fired"] > 0]
+        if len(fired_names) >= 2:
+            multi_fault_seeds = 1
+            for fname in fired_names:
+                co_occurring_by_fault[fname] = 1
+
+    vacuous = [
+        {"name": fname, "armed": counts["armed"], "fired": 0}
+        for fname, counts in sorted(fault_totals.items())
+        if counts["armed"] > 0 and counts["fired"] == 0
+    ]
+
+    required_faults = list(getattr(args, "require_fault", None) or [])
+    required_oracles = list(getattr(args, "require_oracle", None) or [])
+    min_co_occurring = int(getattr(args, "min_co_occurring", 0) or 0)
+
+    missing_required_faults: list[str] = []
+    for rf in required_faults:
+        entry = _lookup_metric(fault_totals, rf)
+        if not entry or entry.get("fired", 0) <= 0:
+            missing_required_faults.append(rf)
+
+    missing_required_oracles: list[str] = []
+    for ro in required_oracles:
+        cnt = _lookup_metric(oracle_totals, ro)
+        if not _is_strict_int(cnt) or cnt <= 0:
+            missing_required_oracles.append(ro)
+
+    co_occurrence_violations: list[str] = []
+    if min_co_occurring > 0:
+        if required_faults:
+            for rf in required_faults:
+                co_cnt = _lookup_metric(co_occurring_by_fault, rf) or 0
+                if co_cnt < min_co_occurring:
+                    co_occurrence_violations.append(
+                        f"fault {rf!r} co-occurred with another fault in {co_cnt} seed(s) (min required: {min_co_occurring})"
+                    )
+        elif multi_fault_seeds < min_co_occurring:
+            co_occurrence_violations.append(
+                f"multi-fault seeds={multi_fault_seeds} < min required {min_co_occurring}"
+            )
+
+    ok = (
+        not vacuous
+        and not never_hits
+        and not missing_required_faults
+        and not missing_required_oracles
+        and not co_occurrence_violations
+    )
     result = {
         "verdict": "PASS" if ok else "FAIL",
+        "mode": mode,
+        "seed_count": seed_count,
         "vacuous_faults": vacuous,
         "never_gate_violations": never_hits,
+        "fault_totals": fault_totals,
+        "oracle_totals": oracle_totals,
+        "multi_fault_seeds": multi_fault_seeds,
+        "co_occurring_seeds_by_fault": co_occurring_by_fault,
+        "missing_required_faults": missing_required_faults,
+        "missing_required_oracles": missing_required_oracles,
+        "co_occurrence_violations": co_occurrence_violations,
     }
     if args.format == "json":
         print(json.dumps(result, indent=2))
     else:
-        print("# DST Honesty Telemetry Check")
+        print(f"# DST Honesty Telemetry Check ({mode}, seeds={seed_count})")
         print(f"- Vacuous faults (armed > 0 && fired == 0): `{len(vacuous)}`")
         for v in vacuous:
             print(f"  - `{v['name']}` (armed={v['armed']}, fired=0)")
         print(f"- Negative (`never!`) gate violations: `{len(never_hits)}`")
         for n in never_hits:
             print(f"  - `{n['name']}` (count={n['count']})")
+        print(f"- Multi-fault co-occurring seeds: `{multi_fault_seeds}` / `{seed_count}`")
+        if missing_required_faults:
+            print(f"- Missing required fired faults: `{', '.join(missing_required_faults)}`")
+        if missing_required_oracles:
+            print(f"- Missing required oracle checks: `{', '.join(missing_required_oracles)}`")
+        for cv in co_occurrence_violations:
+            print(f"- Co-occurrence violation: {cv}")
         print(f"- Verdict: **{result['verdict']}**")
     return 0 if ok else 1
 
@@ -1011,12 +1172,114 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+@contextmanager
+def _ledger_writer(path: Path):
+    """Serialize read-modify-write operations on coverage_ledger.jsonl."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(path.suffix + ".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def _write_jsonl_atomic(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    content = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows)
-    tmp_path.write_text(content, encoding="utf-8")
-    tmp_path.replace(path)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False,
+    ) as temp:
+        tmp_path = Path(temp.name)
+        try:
+            for row in rows:
+                temp.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+            temp.close()
+            tmp_path.replace(path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _req_nonempty_str(obj: dict[str, Any], field: str) -> str:
+    val = obj.get(field)
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return val.strip()
+
+
+def _opt_nonempty_str(obj: dict[str, Any], field: str) -> str | None:
+    val = obj.get(field)
+    if val is None:
+        return None
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{field} must be a non-empty string when provided")
+    return val.strip()
+
+
+def _parse_feedback_findings(path: str, default_rev: str | None) -> list[dict[str, Any]]:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("findings"), list) or not raw["findings"]:
+        raise ValueError("feedback JSON must be an object with a non-empty 'findings' array")
+    rows: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for idx, item in enumerate(raw["findings"]):
+        if not isinstance(item, dict):
+            raise ValueError(f"findings[{idx}] must be an object")
+        source_kind = _req_nonempty_str(item, "source_kind")
+        if source_kind not in FEEDBACK_SOURCES:
+            raise ValueError(
+                f"findings[{idx}]: invalid source_kind {source_kind!r} (expected one of {sorted(FEEDBACK_SOURCES)})"
+            )
+        source_ref = _req_nonempty_str(item, "source_ref")
+        dedup_key = (source_kind, source_ref)
+        if dedup_key in seen_keys:
+            raise ValueError(f"duplicate feedback finding in input: ({source_kind!r}, {source_ref!r})")
+        seen_keys.add(dedup_key)
+
+        gap_types_raw = item.get("gap_types")
+        gap_types: list[str] = []
+        if gap_types_raw is not None:
+            if not isinstance(gap_types_raw, list):
+                raise ValueError(f"findings[{idx}]: gap_types must be a list")
+            for g in gap_types_raw:
+                if not isinstance(g, str) or g not in VALID_GAP_TYPES:
+                    raise ValueError(
+                        f"findings[{idx}]: invalid gap_type {g!r} (expected one of {sorted(VALID_GAP_TYPES)})"
+                    )
+                if g not in gap_types:
+                    gap_types.append(g)
+
+        primitives_raw = item.get("primitives")
+        primitives: list[str] = []
+        if primitives_raw is not None:
+            if not isinstance(primitives_raw, list) or any(
+                not isinstance(p, str) or not p.strip() for p in primitives_raw
+            ):
+                raise ValueError(f"findings[{idx}]: primitives must be a list of non-empty strings")
+            primitives = list(dict.fromkeys(p.strip() for p in primitives_raw))
+
+        key_bytes = json.dumps([source_kind, source_ref], ensure_ascii=False).encode("utf-8")
+        row_id = "fb-" + hashlib.sha256(key_bytes).hexdigest()[:12]
+        rows.append({
+            "row_id": row_id,
+            "kind": "feedback",
+            "source_kind": source_kind,
+            "source_ref": source_ref,
+            "summary": _req_nonempty_str(item, "summary"),
+            "boundary": _opt_nonempty_str(item, "boundary"),
+            "invariant": _opt_nonempty_str(item, "invariant"),
+            "gap_types": gap_types,
+            "primitives": primitives,
+            "anchored_rev": _opt_nonempty_str(item, "anchored_rev") or default_rev,
+            "status": "open",
+            "coverage_ref": None,
+            "reason": None,
+        })
+    return rows
 
 
 def cmd_ledger(args: argparse.Namespace) -> int:
@@ -1025,81 +1288,146 @@ def cmd_ledger(args: argparse.Namespace) -> int:
     ledger_path = Path(args.ledger).resolve() if args.ledger else Path(paths["coverage_ledger_path"])
     head_rev = paths["head_rev"]
 
-    if args.action == "init":
-        existing_rows = _read_jsonl(ledger_path)
-        by_id: dict[str, dict[str, Any]] = {r["row_id"]: r for r in existing_rows if "row_id" in r}
-        added = 0
+    try:
+        if args.action == "init":
+            with _ledger_writer(ledger_path):
+                existing_rows = _read_jsonl(ledger_path)
+                by_id: dict[str, dict[str, Any]] = {r["row_id"]: r for r in existing_rows if "row_id" in r}
+                added = 0
+                feedback_ids: list[str] = []
 
-        if args.audit_json:
-            audit = json.loads(Path(args.audit_json).read_text(encoding="utf-8"))
-            for dw in audit.get("dual_write_candidates", []):
-                key = f"dw:{dw['file']}:{dw['external_line']}:{dw['commit_line']}"
-                rid = "dw-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
-                if rid not in by_id:
-                    by_id[rid] = {
-                        "row_id": rid,
-                        "kind": "dual_write",
-                        "source_ref": f"{dw['file']}:{dw['external_line']}-{dw['commit_line']}",
-                        "summary": f"Dual-write window: {dw['external_snippet']} -> {dw['commit_snippet']}",
-                        "anchored_rev": head_rev,
-                        "status": "open",
-                        "coverage_ref": None,
-                        "reason": None,
-                    }
-                    added += 1
-            for cat, items in audit.get("findings_by_category", {}).items():
-                for item in items:
-                    key = f"seam:{item['rule_id']}:{item['file']}:{item['line']}"
-                    rid = "seam-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
-                    if rid not in by_id:
-                        by_id[rid] = {
-                            "row_id": rid,
-                            "kind": f"seam.{cat}",
-                            "source_ref": f"{item['file']}:{item['line']}",
-                            "summary": f"{item['rule_id']}: {item['snippet']}",
-                            "anchored_rev": head_rev,
-                            "status": "open",
-                            "coverage_ref": None,
-                            "reason": None,
-                        }
-                        added += 1
+                if args.audit_json:
+                    audit = json.loads(Path(args.audit_json).read_text(encoding="utf-8"))
+                    for dw in audit.get("dual_write_candidates", []):
+                        key = f"dw:{dw['file']}:{dw['external_line']}:{dw['commit_line']}"
+                        rid = "dw-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+                        if rid not in by_id:
+                            by_id[rid] = {
+                                "row_id": rid,
+                                "kind": "dual_write",
+                                "source_ref": f"{dw['file']}:{dw['external_line']}-{dw['commit_line']}",
+                                "summary": f"Dual-write window: {dw['external_snippet']} -> {dw['commit_snippet']}",
+                                "anchored_rev": head_rev,
+                                "status": "open",
+                                "coverage_ref": None,
+                                "reason": None,
+                            }
+                            added += 1
+                    for cat, items in audit.get("findings_by_category", {}).items():
+                        for item in items:
+                            key = f"seam:{item['rule_id']}:{item['file']}:{item['line']}"
+                            rid = "seam-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+                            if rid not in by_id:
+                                by_id[rid] = {
+                                    "row_id": rid,
+                                    "kind": f"seam.{cat}",
+                                    "source_ref": f"{item['file']}:{item['line']}",
+                                    "summary": f"{item['rule_id']}: {item['snippet']}",
+                                    "anchored_rev": head_rev,
+                                    "status": "open",
+                                    "coverage_ref": None,
+                                    "reason": None,
+                                }
+                                added += 1
 
-        if args.bugfixes_json:
-            bugfixes = json.loads(Path(args.bugfixes_json).read_text(encoding="utf-8"))
-            for c in bugfixes.get("commits", []):
-                if c.get("score", 0) < args.min_bugfix_score:
-                    continue
-                rid = f"bug-{c['sha']}"
-                if rid not in by_id:
-                    by_id[rid] = {
-                        "row_id": rid,
-                        "kind": "bugfix",
-                        "source_ref": c["sha"],
-                        "prod_files": c.get("prod_files", []),
-                        "signals": c.get("signals", []),
-                        "summary": c.get("subject", ""),
-                        "anchored_rev": head_rev,
-                        "status": "open",
-                        "coverage_ref": None,
-                        "reason": None,
-                    }
-                    added += 1
+                if args.bugfixes_json:
+                    bugfixes = json.loads(Path(args.bugfixes_json).read_text(encoding="utf-8"))
+                    for c in bugfixes.get("commits", []):
+                        if c.get("score", 0) < args.min_bugfix_score:
+                            continue
+                        rid = f"bug-{c['sha']}"
+                        if rid not in by_id:
+                            by_id[rid] = {
+                                "row_id": rid,
+                                "kind": "bugfix",
+                                "source_ref": c["sha"],
+                                "prod_files": c.get("prod_files", []),
+                                "signals": c.get("signals", []),
+                                "summary": c.get("subject", ""),
+                                "anchored_rev": head_rev,
+                                "status": "open",
+                                "coverage_ref": None,
+                                "reason": None,
+                            }
+                            added += 1
 
-        ordered = [by_id[k] for k in sorted(by_id)]
-        _write_jsonl_atomic(ledger_path, ordered)
-        out = {
-            "action": "init",
-            "ledger_path": str(ledger_path),
-            "total_rows": len(ordered),
-            "added_rows": added,
-            "preserved_rows": len(ordered) - added,
-        }
-        if args.format == "json":
-            print(json.dumps(out, indent=2))
-        else:
-            print(f"# Coverage Ledger Initialized (`{ledger_path}`)")
-            print(f"- Total seed rows: `{out['total_rows']}` (added `{added}`, preserved `{out['preserved_rows']}`)")
-        return 0
+                if getattr(args, "feedback_json", None):
+                    for fb_row in _parse_feedback_findings(args.feedback_json, head_rev):
+                        rid = fb_row["row_id"]
+                        feedback_ids.append(rid)
+                        if rid not in by_id:
+                            by_id[rid] = fb_row
+                            added += 1
+
+                ordered = [by_id[k] for k in sorted(by_id)]
+                _write_jsonl_atomic(ledger_path, ordered)
+                out: dict[str, Any] = {
+                    "action": "init",
+                    "ledger_path": str(ledger_path),
+                    "total_rows": len(ordered),
+                    "added_rows": added,
+                    "preserved_rows": len(ordered) - added,
+                }
+                if feedback_ids:
+                    out["feedback_row_ids"] = sorted(feedback_ids)
+                if args.format == "json":
+                    print(json.dumps(out, indent=2))
+                else:
+                    print(f"# Coverage Ledger Initialized (`{ledger_path}`)")
+                    print(f"- Total seed rows: `{out['total_rows']}` (added `{added}`, preserved `{out['preserved_rows']}`)")
+                    for rid in sorted(feedback_ids):
+                        print(f"- Feedback row: `{rid}`")
+                return 0
+
+        if args.action == "close":
+            if not args.row_id or not args.status:
+                raise ValueError("--action close requires --row-id and --status")
+            with _ledger_writer(ledger_path):
+                if not ledger_path.is_file():
+                    raise ValueError(f"coverage ledger not found: {ledger_path}")
+                rows = _read_jsonl(ledger_path)
+                row = next((r for r in rows if r.get("row_id") == args.row_id), None)
+                if row is None:
+                    raise ValueError(f"unknown ledger row_id: {args.row_id!r}")
+                if args.status == "covered":
+                    if not args.coverage_ref or not args.coverage_ref.strip():
+                        raise ValueError("--status covered requires non-empty --coverage-ref")
+                    if args.reason is not None:
+                        raise ValueError("--status covered cannot be combined with --reason")
+                    row["coverage_ref"] = args.coverage_ref.strip()
+                    row["reason"] = None
+                else:
+                    if not args.reason or not args.reason.strip():
+                        raise ValueError(f"--status {args.status} requires non-empty --reason")
+                    if args.coverage_ref is not None:
+                        raise ValueError(f"--status {args.status} cannot be combined with --coverage-ref")
+                    row["coverage_ref"] = None
+                    row["reason"] = args.reason.strip()
+
+                if getattr(args, "gap_type", None):
+                    existing_gaps = list(row.get("gap_types") or [])
+                    for g in args.gap_type:
+                        if g not in existing_gaps:
+                            existing_gaps.append(g)
+                    row["gap_types"] = existing_gaps
+                if getattr(args, "primitive", None):
+                    existing_prims = list(row.get("primitives") or [])
+                    for p in args.primitive:
+                        ps = p.strip()
+                        if ps and ps not in existing_prims:
+                            existing_prims.append(ps)
+                    row["primitives"] = existing_prims
+
+                row["status"] = args.status
+                _write_jsonl_atomic(ledger_path, rows)
+                if args.format == "json":
+                    print(json.dumps(row, indent=2))
+                else:
+                    print(f"- Closed `{row['row_id']}` -> `{row['status']}`")
+                return 0
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     # action == "check"
     if not ledger_path.is_file():
@@ -1430,6 +1758,8 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
             contract_errors.append(f"working tree is dirty ({len(dirty)} file(s)): {', '.join(dirty[:5])}")
 
     # 5. Optional coverage ledger closure check
+    if getattr(args, "feedback_row", None) and not args.ledger:
+        contract_errors.append("--feedback-row requires --ledger")
     if args.ledger:
         lpath = Path(args.ledger)
         if not lpath.is_file():
@@ -1439,6 +1769,17 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
             open_rows = [r.get("row_id", "?") for r in lrows if r.get("status", "open") == "open"]
             if open_rows:
                 contract_errors.append(f"coverage ledger has {len(open_rows)} unclosed open row(s): {', '.join(open_rows[:10])}")
+            rows_by_id = {r["row_id"]: r for r in lrows if "row_id" in r}
+            for row_id in sorted(set(getattr(args, "feedback_row", None) or [])):
+                row = rows_by_id.get(row_id)
+                if not row or row.get("kind") != "feedback":
+                    contract_errors.append(f"unknown feedback row {row_id!r}")
+                elif row.get("status") == "covered" and not str(row.get("coverage_ref") or "").strip():
+                    contract_errors.append(f"feedback row {row_id!r} is covered without coverage_ref")
+                elif row.get("status") in ("deferred", "not_applicable") and not str(row.get("reason") or "").strip():
+                    contract_errors.append(f"feedback row {row_id!r} requires a non-empty reason")
+                elif row.get("status") not in ("covered", "deferred", "not_applicable"):
+                    contract_errors.append(f"feedback row {row_id!r} is not closed (status={row.get('status')!r})")
 
     blocking_findings = [f for f in dedup_findings.values() if f["severity"] == "blocking"]
     advisory_findings = [f for f in dedup_findings.values() if f["severity"] == "advisory"]
@@ -1523,8 +1864,11 @@ def main() -> int:
     p_det.add_argument("--run-cmd", required=True, help="Shell command for one fixed seed (optional {report} placeholder)")
     p_det.add_argument("--timeout", type=int, default=300, help="Timeout per run in seconds")
 
-    p_tel = sub.add_parser("telemetry", help="Validate Armed-vs-Fired and never! gates from a JSON report")
-    p_tel.add_argument("--report-json", required=True, help="Path to simulation JSON report")
+    p_tel = sub.add_parser("telemetry", help="Validate Armed-vs-Fired, never!, and optional Swarm batch gates from a JSON report")
+    p_tel.add_argument("--report-json", required=True, help="Path to simulation JSON report (single run or batch with seeds/runs)")
+    p_tel.add_argument("--require-fault", action="append", help="Fault name that must have fired > 0 in the report (repeatable)")
+    p_tel.add_argument("--require-oracle", action="append", help="Oracle/invariant name that must have checks > 0 (repeatable)")
+    p_tel.add_argument("--min-co-occurring", type=int, default=0, help="Min seeds where required faults (or any >=2 faults) co-occurred")
 
     p_sab = sub.add_parser("sabotage", help="Run DST against a prod mutation, verify compile + failure, and revert/clean up")
     p_sab.add_argument("--run-cmd", required=True, help="DST command expected to fail under mutation")
@@ -1536,17 +1880,25 @@ def main() -> int:
     p_sab.add_argument("--target-file", action="append", help="Restrict in-place mode to specific relative file(s); refuse if other files are dirty")
     p_sab.add_argument("--timeout", type=int, default=300, help="Timeout per command in seconds")
 
-    p_led = sub.add_parser("ledger", help="Initialize or verify explicit closure of coverage_ledger.jsonl")
-    p_led.add_argument("--action", choices=["init", "check"], required=True)
+    p_led = sub.add_parser("ledger", help="Initialize, close, or verify explicit closure of coverage_ledger.jsonl")
+    p_led.add_argument("--action", choices=["init", "close", "check"], required=True)
     p_led.add_argument("--ledger", default=None, help="Explicit path to coverage_ledger.jsonl (defaults to external persistent path)")
     p_led.add_argument("--audit-json", default=None, help="audit_nondeterminism.py --format json output (for init)")
     p_led.add_argument("--bugfixes-json", default=None, help="mine_bugfixes.py --format json output (for init)")
+    p_led.add_argument("--feedback-json", default=None, help="External bug/review findings JSON (for init)")
+    p_led.add_argument("--row-id", default=None, help="Ledger row ID to close (for close)")
+    p_led.add_argument("--status", choices=["covered", "deferred", "not_applicable"], default=None, help="Closure status (for close)")
+    p_led.add_argument("--coverage-ref", default=None, help="Coverage reference for status=covered (for close)")
+    p_led.add_argument("--reason", default=None, help="Concrete reason for deferred/not_applicable (for close)")
+    p_led.add_argument("--gap-type", action="append", choices=sorted(VALID_GAP_TYPES), help="Gap type(s) addressed (for close, repeatable)")
+    p_led.add_argument("--primitive", action="append", help="Generalized fault/op/oracle primitive(s) added (for close, repeatable)")
     p_led.add_argument("--min-bugfix-score", type=int, default=3, help="Minimum bugfix signal score to seed into ledger (default: 3)")
 
     p_rec = sub.add_parser("reconcile", help="Mechanically validate reviewer JSONs, locations, gates, and project final verdict")
     p_rec.add_argument("--reviewer-json", action="append", required=True, help="Path to a reviewer JSON result (repeatable)")
     p_rec.add_argument("--gate-json", action="append", help="Path to a mechanical gate JSON output (imports/determinism/telemetry/sabotage/preflight)")
     p_rec.add_argument("--ledger", default=None, help="Optional coverage_ledger.jsonl to enforce 0 open seed rows")
+    p_rec.add_argument("--feedback-row", action="append", help="Scoped feedback row ID(s) that must be closed in --ledger (repeatable)")
     p_rec.add_argument("--required-dimensions", default="wiring,faults,oracle", help="Comma-separated dimensions that must be covered")
     p_rec.add_argument("--required-gates", default="imports,determinism,telemetry,sabotage", help="Comma-separated mechanical gates required for APPROVED")
     p_rec.add_argument("--allow-dirty", action="store_true", help="Allow uncommitted files in working tree")

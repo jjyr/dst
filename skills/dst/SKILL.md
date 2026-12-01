@@ -1,6 +1,6 @@
 ---
 name: dst
-description: Orchestrate Deterministic Simulation Testing (DST) across polyglot repositories (Rust, Go, TypeScript/JS, Python, C/C++, Java, Kotlin, Scala, C#, Zig, Swift, Ruby, Elixir, PHP) without intruding on repo config. Routes to specialized sub-skills and subagents for nondeterminism & bugfix mining (dst-mine), wave-based implementation (dst-build), dynamically sized read-only adversarial verification with mechanical reconciliation (dst-verify), read-only failing-seed triage (dst-triage), and contract-verified minimal remediation (dst-fix).
+description: Orchestrate Deterministic Simulation Testing (DST) across polyglot repositories (Rust, Go, TypeScript/JS, Python, C/C++, Java, Kotlin, Scala, C#, Zig, Swift, Ruby, Elixir, PHP) without intruding on repo config. Routes to specialized sub-skills and subagents for nondeterminism & bugfix mining (dst-mine), wave-based implementation (dst-build), dynamically sized read-only adversarial verification with mechanical reconciliation (dst-verify), read-only failing-seed triage (dst-triage), contract-verified minimal remediation (dst-fix), and bug-to-swarm generalization from external review/incidents (dst-feedback).
 ---
 
 # DST — Deterministic Simulation Testing Orchestrator
@@ -18,6 +18,7 @@ Choose the smallest sub-skill that fits the user's request, or run the full pipe
 3. **Audit whether DST drives real logic (not theater)** -> Invoke **`dst-verify`** (mechanically sized via `preflight` into Tier S/M/L fresh read-only independent reviewer(s) + centralized worktree `sabotage` + `reconcile` finalizer; NEVER the builder).
 4. **Diagnose a failing seed (Harness vs Business Bug)** -> Invoke **`dst-triage`** (strictly read-only; 3x stability check, shrink, contract verdict with `change_conditions`, parallel-safe across multiple seeds).
 5. **Implement & verify a fix for a triaged failure** -> Invoke **`dst-fix`** (Patch Contract, minimal repository-native fix, anti-weakening sabotage check, ordered verification + fresh chaos batch, `corpus/regressions.txt` lock-in).
+6. **Generalize an external review/incident/user bug into random-seed DST** -> Invoke **`dst-feedback`** (gap analysis -> reusable `Fault` / `Chaos Op` / `Oracle` primitives -> fixed regression with sabotage red-green proof -> Wave 4 random-seed Swarm integration so seeds naturally combine error paths).
 
 ## Full End-to-End Pipeline
 
@@ -35,6 +36,7 @@ When the user asks to design and build DST from scratch (or retrofit an existing
 5. **Stage 5 (`dst-fix`, Tiered Remediation)**:
    - **Harness-side verdicts** (`NON_DETERMINISTIC_LEAK`, `HARNESS_FAKE_BUG`, and `OVERSTRICT_ORACLE` with mandatory sabotage anti-weakening verification): may invoke **`dst-fix`** directly (serialized one failure at a time) during an active build/soak pipeline.
    - **Confirmed production bugs (`PROD_BUG`)**: **present the triage report and recommended Patch Contract to the user first**, and wait for explicit approval before invoking `dst-fix` (unless the user explicitly requested automatic production fixes upfront). Serialize `dst-fix` edits one bug at a time and lock every confirmed `PROD_BUG` seed into `corpus/regressions.txt`.
+6. **Stage 6 (`dst-feedback`, Continuous Bug-to-Swarm Generalization)**: External code review defects, production incidents, and user bug reports can enter here directly — generalize the bug into reusable `Fault`, `Chaos Op`, and `Oracle` primitives, wire them into the random-seed Swarm loop (with `sabotage` red-green proof and batch `telemetry` verification), and route any newly uncovered failing seeds back through `dst-triage` -> `dst-fix`.
 
 ## Non-Negotiable Rules
 

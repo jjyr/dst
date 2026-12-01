@@ -916,7 +916,7 @@ class SkillPackagingTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
         # 2. Every expected skill exists and every scripts/*.py and references/*.md referenced in each SKILL.md exists inside that skill dir
-        expected_skills = {"dst", "dst-mine", "dst-build", "dst-verify", "dst-triage", "dst-fix"}
+        expected_skills = {"dst", "dst-mine", "dst-build", "dst-verify", "dst-triage", "dst-fix", "dst-feedback"}
         actual_skills = {p.parent.name for p in (ROOT / "skills").glob("*/SKILL.md")}
         self.assertEqual(actual_skills, expected_skills)
 

@@ -55,6 +55,13 @@ Do NOT jump straight to a giant random chaos fuzzer before Waves 1–2 are locke
 2. Implement a deterministic **Shrinker** (prefix binary search + bounded delta-debugging) that minimizes any failing seed to a 3–10 step op trace.
 3. Add a permanent regression corpus (`corpus/regressions.txt`, format `<scenario> <seed> [ops] # note`) and wire fast CI gates (`corpus` + focused suite + fixed-seed chaos batch).
 
+## Absorb & Generalize External Bug Feedback
+
+When implementing a `feedback` row from **`dst-feedback`** (see [references/feedback.md](references/feedback.md)):
+1. Add the minimal deterministic regression to `corpus/regressions.txt` (with pre-fix reproduction or `sabotage` red-green proof).
+2. Wire the generalized `Fault` (including sibling boundaries), `Chaos Op`, and universal `Oracle` directly into the **Wave 4 random-seed Swarm loop** (with a bug-biased Swarm sub-profile/weight), rather than writing an isolated single-fault test or static parameter matrix.
+3. Verify the random-seed batch via `verify_dst.py telemetry --report-json <batch> --require-fault <name> --require-oracle <name>` (and `--min-co-occurring` when multiple faults exist).
+
 ## Ledger Closure & Handoff
 
 1. Update every row in `<persistent_dir>/coverage_ledger.jsonl` with its explicit closure status:

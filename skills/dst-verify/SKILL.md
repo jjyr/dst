@@ -146,9 +146,10 @@ python3 scripts/verify_dst.py --repo <repo> --format json determinism \
   --run-cmd "<fixed_seed_cmd_with_{report}>" \
   > "<temporary_dir>/gate-determinism.json"
 
-# 3. Honesty telemetry (Armed-vs-Fired + never!)
+# 3. Honesty telemetry (Armed-vs-Fired + never!; supports multi-seed Swarm batch reports & --require-fault/--require-oracle/--min-co-occurring)
 python3 scripts/verify_dst.py --repo <repo> --format json telemetry \
   --report-json "<temporary_dir>/dst-report.json" \
+  [--require-fault <new_fault> --require-oracle <new_oracle> --min-co-occurring <N>] \
   > "<temporary_dir>/gate-telemetry.json"
 
 # 4. Isolated worktree sabotage (run serially for each wiring & oracle proposal; main worktree stays untouched!)
@@ -179,8 +180,11 @@ python3 scripts/verify_dst.py --repo <repo> reconcile \
   --gate-json "<temporary_dir>/gate-telemetry.json" \
   --gate-json "<temporary_dir>/gate-sabotage-1.json" \
   [--ledger "<persistent_dir>/coverage_ledger.jsonl"] \
+  [--feedback-row "<fb_row_id>"] \
   --out-md "<temporary_dir>/verify-report.md"
 ```
+
+When auditing a **`dst-feedback`** change (see [references/feedback.md](references/feedback.md)), verify independently that the generalized fault/op/oracle is genuinely wired into production paths and the Wave 4 random-seed Swarm loop (not an isolated single-fault test), pass `--feedback-row <row_id>` with `--ledger`, and confirm `telemetry` (with `--require-fault`/`--require-oracle`) and `sabotage` passed.
 
 `reconcile` fails closed unless:
 - every `reviewed_files` entry and `findings[].location` exists in `<repo>` within real file line bounds,
