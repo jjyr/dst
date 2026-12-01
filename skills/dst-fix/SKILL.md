@@ -27,7 +27,7 @@ Evaluate every candidate fix in strict order — never trade an earlier property
 
 ## Step 1: Establish the Patch Contract (Before Editing)
 
-Before touching any source file, verify from repository evidence (and re-run `scripts/triage_seed.py --repo <repo> repro` if reproduction on the current `HEAD` was not already executed):
+Before touching any source file, load the validated `<temporary_dir>/triage-verdict-<fp>.json` (verify via `scripts/triage_seed.py --repo <repo> validate-verdict --verdict-json <path>` if not already checked) and re-run `scripts/triage_seed.py --repo <repo> repro` if reproduction on the current `HEAD` was not already executed:
 
 - **Verdict & root cause**: exact `file:line`, failing scenario/seed/ops, and shrunk op sequence
 - **Broken invariant & narrowest boundary**: the exact state transition, lock/transaction boundary, seam, or contract where enforcement belongs

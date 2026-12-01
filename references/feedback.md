@@ -74,10 +74,12 @@ Execute via `dst-build` (reusing existing seams, handlers, and universal oracle)
 
 ## 4. Random-Seed Verification & Closure
 
-Run a batch of random seeds (e.g., 50–200 seeds) and emit a standard simulation telemetry JSON report containing per-seed `faults`, `oracles`, and `never` counters (under top-level `seeds` or `runs`):
+Run a batch of random seeds (e.g., 50–200 seeds) and emit a canonical v2 `dst.report` JSON containing per-seed `faults`, `oracles`, and `never` counters under top-level `seeds`:
 
 ```json
 {
+  "schema_version": 2,
+  "kind": "dst.report",
   "seeds": [
     {
       "seed": 101,

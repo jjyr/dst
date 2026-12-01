@@ -3,10 +3,10 @@
 ## 1. Zero-Intrusion Workspace Discipline (Two-Tier External Storage)
 - Never drop temporary plans, `.dst.json` configs, or triage dumps into a target repository.
 - Resolve external directories and version-drift status via `python3 scripts/verify_dst.py --repo <repo> state-paths --mkdir`:
-  - **Reusable State** (`<tempdir>/dst-state/<repo>-<hash>/` by default, or `$DST_STATE_DIR/dst/<repo>-<hash>/` when explicitly opted in; never writes under `$HOME/.local` by default so sandboxed agents run without extra permissions): reusable `blueprint.md`, `coverage_ledger.jsonl`, and `exclusions.json` (known intentional exclusions / false-positive dismissals).
-    - **Version pinning**: End `blueprint.md` with `Repository:` and `Revision: <head_sha>` lines; anchor `exclusions.json` entries with `anchored_rev` and/or `file` + `file_sha256`. Always treat prior `exclusions.json` entries as **evidence, not authority** — re-verify stale entries against current source.
+  - **Reusable State** (`<tempdir>/dst-state/<repo>-<hash>/` by default, or `$DST_STATE_DIR/dst/<repo>-<hash>/` when explicitly opted in; never writes under `$HOME/.local` by default so sandboxed agents run without extra permissions): reusable `blueprint.md`, `coverage_ledger.jsonl`, and `exclusions.json` (managed via `verify_dst.py exclusions`; see [references/protocol.md](protocol.md) for all v2 schemas).
+    - **Version pinning**: End `blueprint.md` with `Repository:` and `Revision: <head_sha>` lines; anchor `exclusions.json` entries with `anchored_rev` and `file` + `file_sha256`. Always treat prior `exclusions.json` entries as **evidence, not authority** — re-verify stale entries against current source.
     - **Explicit seed closure**: Every high-signal bugfix, seam, and dual-write row seeded into `coverage_ledger.jsonl` must close explicitly as `covered`, `not_applicable`, or `deferred` (never silently dropped).
-  - **Temporary** (`<tempdir>/dst-tmp-<repo>-<hash>/`): disposable JSON reports, worker outputs, sabotage patches/logs, and `triage-*.md` packets.
+  - **Temporary** (`<tempdir>/dst-tmp-<repo>-<hash>/`): disposable JSON reports, worker outputs, sabotage patches/logs, `triage-*.md` packets, and `triage-verdict-*.json` handoffs.
 - The only files committed to a target repository are real production seam refactors, the simulation harness itself, and the permanent regression corpus (e.g. `corpus/regressions.txt`).
 
 ## 2. The 6 Mandatory OS-Boundary Seams

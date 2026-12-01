@@ -21,20 +21,19 @@ Read [references/principles.md](references/principles.md) first.
 ## Step 0: Mechanical Preflight & Dynamic Sizing
 
 ```sh
-python3 scripts/verify_dst.py --repo <repo> state-paths --mkdir --format json
-python3 scripts/verify_dst.py --repo <repo> preflight \
+python3 scripts/verify_dst.py --repo <repo> --format json state-paths --mkdir
+python3 scripts/verify_dst.py --repo <repo> --format json preflight \
   --sim-dir <sim_dir> \
   --run-cmd "<baseline_dst_cmd>" \
   --usable-slots <host_slot_limit> \
   --subagents-available <true|false> \
-  --use-worktree \
-  --format json > "<temporary_dir>/gate-preflight.json"
+  --use-worktree > "<temporary_dir>/gate-preflight.json"
 ```
 
-Interpret `status` and `recommended_plan`:
-- **`blocked` (subagents unavailable)**: Do **NOT** silently fall back to builder self-audit and grant `APPROVED`. Stop and report `BLOCKED (independent reviewer unavailable)` (or run explicitly labeled `SELF_AUDIT_ONLY` only if the user authorizes it).
-- **`blocked` (baseline `--run-cmd` failed)**: Stop immediately — fix the broken baseline before spending audit tokens.
-- **`ready`**: Dispatch workers strictly according to `recommended_plan`:
+Interpret `verdict` and `recommended_plan`:
+- **`BLOCKED` (subagents unavailable)**: Do **NOT** silently fall back to builder self-audit and grant `APPROVED`. Stop and report `BLOCKED (independent reviewer unavailable)` (or run explicitly labeled `SELF_AUDIT_ONLY` only if the user authorizes it).
+- **`BLOCKED` (baseline `--run-cmd` failed)**: Stop immediately — fix the broken baseline before spending audit tokens.
+- **`READY`**: Dispatch workers strictly according to `recommended_plan`:
   - **Tier S** (`<= 6` files & `<= 1200` lines, or `--scope-mode incremental`): **1** fresh zero-bias reviewer covering all 3 dimensions (`wiring`, `faults`, `oracle`).
   - **Tier M** (medium harness): **2–3** parallel read-only reviewers split by applicable dimensions (`wiring`, `faults`, `oracle`).
   - **Tier L** (large/multi-crate harness): **`N` subsystem shard reviewers** (`wiring` + `faults` per slice) **+ 1 global `oracle` reviewer**, dispatched through a bounded pool (`<= max_concurrent_workers`, refilling slots as workers finish and pass acceptance).
@@ -92,6 +91,8 @@ Every reviewer writes ONLY to its assigned `<temporary_dir>/reviewer-<id>.json`:
 
 ```json
 {
+  "schema_version": 2,
+  "kind": "dst.reviewer",
   "reviewer": "reviewer-wiring",
   "pass": 1,
   "dimensions_covered": ["wiring"],
@@ -106,7 +107,7 @@ Every reviewer writes ONLY to its assigned `<temporary_dir>/reviewer-<id>.json`:
       "location": "path:line",
       "evidence": "concrete source/command proof",
       "counterevidence": "strongest alternative explanation checked",
-      "change_conditions": "concrete evidence that would flip this finding",
+      "change_conditions": "required for blocking: concrete evidence that would flip this finding",
       "remediation": "concrete fix"
     }
   ],

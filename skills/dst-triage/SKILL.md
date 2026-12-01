@@ -41,10 +41,17 @@ Inspect the failing assertion in the Oracle:
 
 ## Triage Output Format (Handoff Contract)
 
-Always conclude with a compact, self-contained diagnosis ready for user review or `dst-fix`:
+Write a canonical v2 verdict JSON (`kind: "dst.triage.verdict"`, see [references/protocol.md](references/protocol.md)) to `<temporary_dir>/triage-verdict-<fp>.json` and validate it mechanically before handoff:
+
+```sh
+python3 scripts/triage_seed.py --repo <repo> --format json validate-verdict \
+  --verdict-json "<temporary_dir>/triage-verdict-<fp>.json"
+```
+
+Always conclude with a compact, self-contained summary referencing the validated verdict JSON:
 - **Verdict**: one of `PROD_BUG`, `NON_DETERMINISTIC_LEAK`, `HARNESS_FAKE_BUG`, or `OVERSTRICT_ORACLE`
 - **Proof type**: `executed` (3x repro + shrink) vs `static-only`
-- **Reproduction metadata**: exact `--run-cmd`, scenario, seed, ops, `$TMPDIR` triage packet path, and minimal shrunk op sequence
+- **Reproduction metadata**: exact `--run-cmd`, scenario, seed, ops, `$TMPDIR` triage packet path, validated verdict JSON path, and minimal shrunk op sequence
 - **Root cause**: exact `file:line` and violated invariant or contract
 - **Evidence** supporting the verdict AND **strongest counterevidence** (why the alternative harness/prod hypothesis was ruled out)
 - **Change conditions** (mandatory for `HARNESS_FAKE_BUG` / `OVERSTRICT_ORACLE`: the exact real-world OS/protocol condition that would flip this verdict to `PROD_BUG`)

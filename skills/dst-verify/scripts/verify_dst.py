@@ -32,10 +32,28 @@ SOURCE_EXTS = {
     ".java", ".kt", ".kts", ".scala", ".cs", ".zig", ".swift",
     ".rb", ".ex", ".exs", ".php",
 }
+SCHEMA_VERSION = 2
 VALID_DIMENSIONS = ("wiring", "faults", "oracle")
 VALID_LEDGER_STATUSES = {"open", "covered", "not_applicable", "deferred"}
 FEEDBACK_SOURCES = {"review", "incident", "user_report", "dst_failure"}
 VALID_GAP_TYPES = {"seam", "failpoint", "chaos_op", "oracle", "swarm_weight"}
+GATE_KINDS = {
+    "dst.gate.imports": "imports",
+    "dst.gate.determinism": "determinism",
+    "dst.gate.telemetry": "telemetry",
+    "dst.gate.sabotage": "sabotage",
+    "dst.gate.preflight": "preflight",
+}
+
+
+def _envelope(kind: str, ok: bool, verdict: str, **payload: Any) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "kind": kind,
+        "ok": ok,
+        "verdict": verdict,
+        **payload,
+    }
 
 # Volatile timing/duration tokens stripped when comparing stdout if no structured digest is provided
 VOLATILE_PATTERNS = (
@@ -253,17 +271,20 @@ def _scan_sim_imports(
         key = pkg.replace("_", "-")
         canonical_hits[key] = canonical_hits.get(key, 0) + count
 
-    return {
-        "sim_dir": str(sim_dir.relative_to(root)),
-        "sim_source_files": sim_files,
-        "sim_source_lines": sim_lines,
-        "sim_subdirs": sorted(sim_subdirs),
-        "fault_seam_hits": fault_seam_hits,
-        "files_referencing_prod": files_with_prod_refs,
-        "prod_packages_discovered": len(prod_pkgs),
-        "prod_packages_referenced": dict(sorted(canonical_hits.items(), key=lambda kv: -kv[1])),
-        "verdict": "PASS" if len(canonical_hits) >= min_prod_packages else "FAIL_LIKELY_THEATER",
-    }
+    verdict = "PASS" if len(canonical_hits) >= min_prod_packages else "FAIL_LIKELY_THEATER"
+    return _envelope(
+        "dst.gate.imports",
+        ok=verdict == "PASS",
+        verdict=verdict,
+        sim_dir=str(sim_dir.relative_to(root)),
+        sim_source_files=sim_files,
+        sim_source_lines=sim_lines,
+        sim_subdirs=sorted(sim_subdirs),
+        fault_seam_hits=fault_seam_hits,
+        files_referencing_prod=files_with_prod_refs,
+        prod_packages_discovered=len(prod_pkgs),
+        prod_packages_referenced=dict(sorted(canonical_hits.items(), key=lambda kv: -kv[1])),
+    )
 
 
 def cmd_imports(args: argparse.Namespace) -> int:
@@ -351,12 +372,14 @@ def cmd_determinism(args: argparse.Namespace) -> int:
             runs.append({"run": idx, "source": source, "digest": digest, "canonical": canonical})
 
         same = runs[0]["digest"] == runs[1]["digest"]
-        summary = {
-            "verdict": "PASS_DETERMINISTIC" if same else "FAIL_NONDETERMINISTIC",
-            "source": runs[0]["source"],
-            "run1_digest": runs[0]["digest"],
-            "run2_digest": runs[1]["digest"],
-        }
+        summary = _envelope(
+            "dst.gate.determinism",
+            ok=same,
+            verdict="PASS_DETERMINISTIC" if same else "FAIL_NONDETERMINISTIC",
+            source=runs[0]["source"],
+            run1_digest=runs[0]["digest"],
+            run2_digest=runs[1]["digest"],
+        )
         if args.format == "json":
             print(json.dumps(summary, indent=2))
         else:
@@ -379,126 +402,115 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _extract_telemetry_from_node(
-    root_node: Any,
+def _parse_seed_telemetry(
+    node: Any,
+    label: str,
 ) -> tuple[dict[str, dict[str, int]], dict[str, int], list[dict[str, Any]]]:
-    """Extract fault counters, oracle check counts, and never! hits from a JSON subtree."""
+    """Strictly parse canonical v2 telemetry counters from a single seed/run object."""
+    if not isinstance(node, dict):
+        raise ValueError(f"{label}: expected JSON object")
+
     faults: dict[str, dict[str, int]] = {}
+    faults_raw = node.get("faults", {})
+    if not isinstance(faults_raw, dict):
+        raise ValueError(f"{label}.faults must be an object mapping fault_name -> {{armed, fired}}")
+    for fname, counts in faults_raw.items():
+        if not isinstance(fname, str) or not fname.strip():
+            raise ValueError(f"{label}.faults keys must be non-empty strings")
+        if (
+            not isinstance(counts, dict)
+            or not _is_strict_int(counts.get("armed"))
+            or not _is_strict_int(counts.get("fired"))
+            or counts["armed"] < 0
+            or counts["fired"] < 0
+        ):
+            raise ValueError(
+                f"{label}.faults[{fname!r}] must be {{'armed': <int>=0, 'fired': <int>=0}}"
+            )
+        faults[fname] = {"armed": counts["armed"], "fired": counts["fired"]}
+
     oracles: dict[str, int] = {}
+    oracles_raw = node.get("oracles", {})
+    if not isinstance(oracles_raw, dict):
+        raise ValueError(f"{label}.oracles must be an object mapping oracle_name -> non-negative int")
+    for oname, cnt in oracles_raw.items():
+        if not isinstance(oname, str) or not oname.strip():
+            raise ValueError(f"{label}.oracles keys must be non-empty strings")
+        if not _is_strict_int(cnt) or cnt < 0:
+            raise ValueError(f"{label}.oracles[{oname!r}] must be a non-negative integer")
+        oracles[oname] = cnt
+
     never_hits: list[dict[str, Any]] = []
+    never_raw = node.get("never", {})
+    if not isinstance(never_raw, dict):
+        raise ValueError(f"{label}.never must be an object mapping gate_name -> non-negative int")
+    for nname, cnt in never_raw.items():
+        if not isinstance(nname, str) or not nname.strip():
+            raise ValueError(f"{label}.never keys must be non-empty strings")
+        if not _is_strict_int(cnt) or cnt < 0:
+            raise ValueError(f"{label}.never[{nname!r}] must be a non-negative integer")
+        if cnt > 0:
+            never_hits.append({"name": nname, "count": cnt})
 
-    def add_fault(name: str, armed: int, fired: int) -> None:
-        entry = faults.setdefault(name, {"armed": 0, "fired": 0})
-        entry["armed"] += armed
-        entry["fired"] += fired
-
-    def add_oracle(name: str, count: int) -> None:
-        oracles[name] = oracles.get(name, 0) + count
-
-    def walk(node: Any, path: str = "", leaf: str = "") -> None:
-        if isinstance(node, dict):
-            if (
-                "armed" in node
-                and "fired" in node
-                and _is_strict_int(node["armed"])
-                and _is_strict_int(node["fired"])
-            ):
-                fname = str(node.get("name") or leaf or path)
-                add_fault(fname, node["armed"], node["fired"])
-                return
-            for k, v in node.items():
-                kl = k.lower()
-                child_path = f"{path}.{k}".lstrip(".")
-                if ("never" in kl or "blocked_command" in kl) and _is_strict_int(v) and v > 0:
-                    never_hits.append({"name": child_path, "count": v})
-                elif ("never" in kl) and isinstance(v, dict):
-                    for nk, nv in v.items():
-                        if _is_strict_int(nv) and nv > 0:
-                            never_hits.append({"name": nk, "count": nv})
-                elif kl in ("oracles", "oracle_checks", "invariants") and isinstance(v, dict):
-                    for ok_name, ok_val in v.items():
-                        if _is_strict_int(ok_val):
-                            add_oracle(ok_name, ok_val)
-                        elif isinstance(ok_val, dict):
-                            cnt = ok_val.get("checks", ok_val.get("count", ok_val.get("passed")))
-                            if _is_strict_int(cnt):
-                                add_oracle(ok_name, cnt)
-                else:
-                    walk(v, child_path, k)
-        elif isinstance(node, list):
-            for idx, item in enumerate(node):
-                walk(item, f"{path}[{idx}]", leaf)
-
-    walk(root_node)
     return faults, oracles, never_hits
 
 
 def _lookup_metric(totals: dict[str, Any], name: str) -> Any | None:
-    if name in totals:
-        return totals[name]
-    suffix = f".{name}"
-    for key, val in totals.items():
-        if key.endswith(suffix):
-            return val
-    return None
+    return totals.get(name)
 
 
 def cmd_telemetry(args: argparse.Namespace) -> int:
-    data = json.loads(Path(args.report_json).read_text(encoding="utf-8"))
-    batch_items: list[Any] | None = None
-    batch_key: str | None = None
-    if isinstance(data, dict):
-        for candidate in ("seeds", "runs"):
-            if isinstance(data.get(candidate), list) and data[candidate] and all(
-                isinstance(x, dict) for x in data[candidate]
-            ):
-                batch_items = data[candidate]
-                batch_key = candidate
-                break
+    try:
+        data = json.loads(Path(args.report_json).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("report JSON must be an object")
+        if data.get("schema_version") != SCHEMA_VERSION or data.get("kind") != "dst.report":
+            raise ValueError(
+                f"report JSON must have schema_version={SCHEMA_VERSION} and kind='dst.report'"
+            )
 
-    fault_totals: dict[str, dict[str, int]] = {}
-    oracle_totals: dict[str, int] = {}
-    never_hits: list[dict[str, Any]] = []
-    co_occurring_by_fault: dict[str, int] = {}
-    multi_fault_seeds = 0
+        fault_totals: dict[str, dict[str, int]] = {}
+        oracle_totals: dict[str, int] = {}
+        never_hits: list[dict[str, Any]] = []
+        co_occurring_by_fault: dict[str, int] = {}
+        multi_fault_seeds = 0
 
-    if batch_items is not None:
-        mode = "batch"
-        seed_count = len(batch_items)
-        # Check any top-level never! / summary fields outside the batch array
-        top_rest = {k: v for k, v in data.items() if k != batch_key}
-        _, top_oracles, top_never = _extract_telemetry_from_node(top_rest)
-        never_hits.extend(top_never)
-        for oname, ocount in top_oracles.items():
-            oracle_totals[oname] = oracle_totals.get(oname, 0) + ocount
-
-        for idx, item in enumerate(batch_items):
-            s_faults, s_oracles, s_never = _extract_telemetry_from_node(item)
-            seed_label = item.get("seed", idx)
-            for nh in s_never:
-                never_hits.append({"name": f"seed[{seed_label}].{nh['name']}", "count": nh["count"]})
-            fired_in_seed: list[str] = []
-            for fname, counts in s_faults.items():
-                agg = fault_totals.setdefault(fname, {"armed": 0, "fired": 0})
-                agg["armed"] += counts["armed"]
-                agg["fired"] += counts["fired"]
-                if counts["fired"] > 0:
-                    fired_in_seed.append(fname)
-            if len(fired_in_seed) >= 2:
-                multi_fault_seeds += 1
-                for fname in fired_in_seed:
-                    co_occurring_by_fault[fname] = co_occurring_by_fault.get(fname, 0) + 1
-            for oname, ocount in s_oracles.items():
-                oracle_totals[oname] = oracle_totals.get(oname, 0) + ocount
-    else:
-        mode = "single"
-        seed_count = 1
-        fault_totals, oracle_totals, never_hits = _extract_telemetry_from_node(data)
-        fired_names = [fname for fname, c in fault_totals.items() if c["fired"] > 0]
-        if len(fired_names) >= 2:
-            multi_fault_seeds = 1
-            for fname in fired_names:
-                co_occurring_by_fault[fname] = 1
+        if "seeds" in data:
+            batch_items = data["seeds"]
+            if not isinstance(batch_items, list) or not batch_items:
+                raise ValueError("batch report 'seeds' must be a non-empty list")
+            mode = "batch"
+            seed_count = len(batch_items)
+            for idx, item in enumerate(batch_items):
+                seed_label = item.get("seed", idx) if isinstance(item, dict) else idx
+                s_faults, s_oracles, s_never = _parse_seed_telemetry(item, f"seeds[{idx}]")
+                for nh in s_never:
+                    never_hits.append({"name": f"seed[{seed_label}].{nh['name']}", "count": nh["count"]})
+                fired_in_seed: list[str] = []
+                for fname, counts in s_faults.items():
+                    agg = fault_totals.setdefault(fname, {"armed": 0, "fired": 0})
+                    agg["armed"] += counts["armed"]
+                    agg["fired"] += counts["fired"]
+                    if counts["fired"] > 0:
+                        fired_in_seed.append(fname)
+                if len(fired_in_seed) >= 2:
+                    multi_fault_seeds += 1
+                    for fname in fired_in_seed:
+                        co_occurring_by_fault[fname] = co_occurring_by_fault.get(fname, 0) + 1
+                for oname, ocount in s_oracles.items():
+                    oracle_totals[oname] = oracle_totals.get(oname, 0) + ocount
+        else:
+            mode = "single"
+            seed_count = 1
+            fault_totals, oracle_totals, never_hits = _parse_seed_telemetry(data, "report")
+            fired_names = [fname for fname, c in fault_totals.items() if c["fired"] > 0]
+            if len(fired_names) >= 2:
+                multi_fault_seeds = 1
+                for fname in fired_names:
+                    co_occurring_by_fault[fname] = 1
+    except (OSError, ValueError) as exc:
+        print(f"Error: invalid dst.report JSON: {exc}", file=sys.stderr)
+        return 2
 
     vacuous = [
         {"name": fname, "armed": counts["armed"], "fired": 0}
@@ -543,20 +555,22 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         and not missing_required_oracles
         and not co_occurrence_violations
     )
-    result = {
-        "verdict": "PASS" if ok else "FAIL",
-        "mode": mode,
-        "seed_count": seed_count,
-        "vacuous_faults": vacuous,
-        "never_gate_violations": never_hits,
-        "fault_totals": fault_totals,
-        "oracle_totals": oracle_totals,
-        "multi_fault_seeds": multi_fault_seeds,
-        "co_occurring_seeds_by_fault": co_occurring_by_fault,
-        "missing_required_faults": missing_required_faults,
-        "missing_required_oracles": missing_required_oracles,
-        "co_occurrence_violations": co_occurrence_violations,
-    }
+    result = _envelope(
+        "dst.gate.telemetry",
+        ok=ok,
+        verdict="PASS" if ok else "FAIL",
+        mode=mode,
+        seed_count=seed_count,
+        vacuous_faults=vacuous,
+        never_gate_violations=never_hits,
+        fault_totals=fault_totals,
+        oracle_totals=oracle_totals,
+        multi_fault_seeds=multi_fault_seeds,
+        co_occurring_seeds_by_fault=co_occurring_by_fault,
+        missing_required_faults=missing_required_faults,
+        missing_required_oracles=missing_required_oracles,
+        co_occurrence_violations=co_occurrence_violations,
+    )
     if args.format == "json":
         print(json.dumps(result, indent=2))
     else:
@@ -671,16 +685,18 @@ def cmd_sabotage(args: argparse.Namespace) -> int:
             except OSError:
                 pass
 
-        result = {
-            "mode": "isolated-worktree",
-            "mutated_files": modified,
-            "reverted": True,
-            "main_worktree_untouched": True,
-            "build_exit_code": build_exit,
-            "sim_exit_code": run_exit,
-            "expect_pattern_matched": pattern_ok if args.expect_pattern else None,
-            "verdict": verdict,
-        }
+        result = _envelope(
+            "dst.gate.sabotage",
+            ok=verdict == "PASS_BUG_CAUGHT",
+            verdict=verdict,
+            mode="isolated-worktree",
+            mutated_files=modified,
+            reverted=True,
+            main_worktree_untouched=True,
+            build_exit_code=build_exit,
+            sim_exit_code=run_exit,
+            expect_pattern_matched=pattern_ok if args.expect_pattern else None,
+        )
         if args.format == "json":
             print(json.dumps(result, indent=2))
         else:
@@ -726,15 +742,17 @@ def cmd_sabotage(args: argparse.Namespace) -> int:
     finally:
         _git(root, "checkout", "--", *modified)
 
-    result = {
-        "mode": "in-place",
-        "mutated_files": modified,
-        "reverted": True,
-        "build_exit_code": build_exit,
-        "sim_exit_code": run_exit,
-        "expect_pattern_matched": pattern_ok if args.expect_pattern else None,
-        "verdict": verdict,
-    }
+    result = _envelope(
+        "dst.gate.sabotage",
+        ok=verdict == "PASS_BUG_CAUGHT",
+        verdict=verdict,
+        mode="in-place",
+        mutated_files=modified,
+        reverted=True,
+        build_exit_code=build_exit,
+        sim_exit_code=run_exit,
+        expect_pattern_matched=pattern_ok if args.expect_pattern else None,
+    )
     if args.format == "json":
         print(json.dumps(result, indent=2))
     else:
@@ -777,12 +795,19 @@ def _check_staleness(root: Path, persistent_dir: Path, head_rev: str | None) -> 
                 "head_rev": head_rev,
             }
 
-    # 2. Exclusions staleness
+    # 2. Exclusions staleness (canonical v2 dst.exclusions schema)
     exc_status: dict[str, Any] = {"status": "missing", "total": 0, "stale_entries": []}
     if exclusions_path.is_file():
         try:
             raw = json.loads(exclusions_path.read_text(encoding="utf-8"))
-            entries = raw if isinstance(raw, list) else raw.get("entries", [])
+            if (
+                not isinstance(raw, dict)
+                or raw.get("schema_version") != SCHEMA_VERSION
+                or raw.get("kind") != "dst.exclusions"
+                or not isinstance(raw.get("entries"), list)
+            ):
+                raise ValueError("invalid dst.exclusions envelope")
+            entries = raw["entries"]
         except (ValueError, AttributeError):
             exc_status = {"status": "malformed", "total": 0, "stale_entries": []}
         else:
@@ -873,7 +898,7 @@ def cmd_state_paths(args: argparse.Namespace) -> int:
         Path(paths["persistent_dir"]).mkdir(parents=True, exist_ok=True)
         Path(paths["temporary_dir"]).mkdir(parents=True, exist_ok=True)
     if args.format == "json":
-        print(json.dumps(paths, indent=2))
+        print(json.dumps(_envelope("dst.state_paths", ok=True, verdict="PASS", **paths), indent=2))
     else:
         print(f"# External DST Storage (`{root.name}`)")
         if paths["head_rev"]:
@@ -1128,22 +1153,25 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     open_rows = paths["staleness"]["coverage_ledger"].get("counts", {}).get("open", 0)
     plan = _build_dynamic_review_plan(inventory, args.usable_slots, args.scope_mode, open_rows)
     blocked = any(c["severity"] == "block" and c["status"] == "fail" for c in checks)
-    status = "blocked" if blocked else "ready"
+    ok = not blocked
+    verdict = "READY" if ok else "BLOCKED"
 
-    result = {
-        "status": status,
-        "repo": str(root),
-        "head_rev": paths["head_rev"],
-        "sim_inventory": inventory,
-        "staleness": paths["staleness"],
-        "checks": checks,
-        "recommended_plan": plan,
-    }
+    result = _envelope(
+        "dst.gate.preflight",
+        ok=ok,
+        verdict=verdict,
+        repo=str(root),
+        head_rev=paths["head_rev"],
+        sim_inventory=inventory,
+        staleness=paths["staleness"],
+        checks=checks,
+        recommended_plan=plan,
+    )
     if args.format == "json":
         print(json.dumps(result, indent=2))
     else:
         print(f"# DST Verify Preflight (`{root.name}`)")
-        print(f"- Status: **{status.upper()}**")
+        print(f"- Verdict: **{verdict}**")
         print(f"- Recommended Tier: **`Tier {plan['tier']}`** ({len(plan['workers'])} worker(s), max concurrent `{plan['max_concurrent_workers']}`)")
         print(f"- Rationale: {plan['rationale']}")
         print("## Checks")
@@ -1152,7 +1180,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         print("## Worker Assignments (All Read-Only; Sabotage Runs Centrally)")
         for w in plan["workers"]:
             print(f"- `{w['id']}` ({', '.join(w['dimensions'])}): {w['role']} [scope: `{w['scope']}`]")
-    return 0 if status == "ready" else 1
+    return 0 if ok else 1
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -1263,7 +1291,7 @@ def _parse_feedback_findings(path: str, default_rev: str | None) -> list[dict[st
             primitives = list(dict.fromkeys(p.strip() for p in primitives_raw))
 
         key_bytes = json.dumps([source_kind, source_ref], ensure_ascii=False).encode("utf-8")
-        row_id = "fb-" + hashlib.sha256(key_bytes).hexdigest()[:12]
+        row_id = "fb-" + hashlib.sha256(key_bytes).hexdigest()[:10]
         rows.append({
             "row_id": row_id,
             "kind": "feedback",
@@ -1307,6 +1335,8 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                                 "kind": "dual_write",
                                 "source_ref": f"{dw['file']}:{dw['external_line']}-{dw['commit_line']}",
                                 "summary": f"Dual-write window: {dw['external_snippet']} -> {dw['commit_snippet']}",
+                                "gap_types": [],
+                                "primitives": [],
                                 "anchored_rev": head_rev,
                                 "status": "open",
                                 "coverage_ref": None,
@@ -1320,9 +1350,12 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                             if rid not in by_id:
                                 by_id[rid] = {
                                     "row_id": rid,
-                                    "kind": f"seam.{cat}",
+                                    "kind": "seam",
+                                    "category": cat,
                                     "source_ref": f"{item['file']}:{item['line']}",
                                     "summary": f"{item['rule_id']}: {item['snippet']}",
+                                    "gap_types": [],
+                                    "primitives": [],
                                     "anchored_rev": head_rev,
                                     "status": "open",
                                     "coverage_ref": None,
@@ -1335,15 +1368,18 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                     for c in bugfixes.get("commits", []):
                         if c.get("score", 0) < args.min_bugfix_score:
                             continue
-                        rid = f"bug-{c['sha']}"
+                        sha10 = str(c["sha"])[:10]
+                        rid = f"bug-{sha10}"
                         if rid not in by_id:
                             by_id[rid] = {
                                 "row_id": rid,
                                 "kind": "bugfix",
-                                "source_ref": c["sha"],
+                                "source_ref": sha10,
                                 "prod_files": c.get("prod_files", []),
                                 "signals": c.get("signals", []),
                                 "summary": c.get("subject", ""),
+                                "gap_types": [],
+                                "primitives": [],
                                 "anchored_rev": head_rev,
                                 "status": "open",
                                 "coverage_ref": None,
@@ -1361,13 +1397,16 @@ def cmd_ledger(args: argparse.Namespace) -> int:
 
                 ordered = [by_id[k] for k in sorted(by_id)]
                 _write_jsonl_atomic(ledger_path, ordered)
-                out: dict[str, Any] = {
-                    "action": "init",
-                    "ledger_path": str(ledger_path),
-                    "total_rows": len(ordered),
-                    "added_rows": added,
-                    "preserved_rows": len(ordered) - added,
-                }
+                out = _envelope(
+                    "dst.ledger.init",
+                    ok=True,
+                    verdict="PASS",
+                    action="init",
+                    ledger_path=str(ledger_path),
+                    total_rows=len(ordered),
+                    added_rows=added,
+                    preserved_rows=len(ordered) - added,
+                )
                 if feedback_ids:
                     out["feedback_row_ids"] = sorted(feedback_ids)
                 if args.format == "json":
@@ -1421,7 +1460,12 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 row["status"] = args.status
                 _write_jsonl_atomic(ledger_path, rows)
                 if args.format == "json":
-                    print(json.dumps(row, indent=2))
+                    print(
+                        json.dumps(
+                            _envelope("dst.ledger.close", ok=True, verdict="PASS", action="close", row=row),
+                            indent=2,
+                        )
+                    )
                 else:
                     print(f"- Closed `{row['row_id']}` -> `{row['status']}`")
                 return 0
@@ -1453,14 +1497,17 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             errors.append(f"{rid}: status={st!r} requires non-empty reason")
 
     ok = len(open_ids) == 0 and len(errors) == 0
-    result = {
-        "ledger_path": str(ledger_path),
-        "total_rows": len(rows),
-        "counts": counts,
-        "open_row_ids": open_ids,
-        "errors": errors,
-        "verdict": "PASS" if ok else "FAIL_UNCLOSED_ROWS",
-    }
+    result = _envelope(
+        "dst.ledger.check",
+        ok=ok,
+        verdict="PASS" if ok else "FAIL_UNCLOSED_ROWS",
+        action="check",
+        ledger_path=str(ledger_path),
+        total_rows=len(rows),
+        counts=counts,
+        open_row_ids=open_ids,
+        errors=errors,
+    )
     if args.format == "json":
         print(json.dumps(result, indent=2))
     else:
@@ -1510,30 +1557,141 @@ def _validate_location(root: Path, loc: str, line_cache: dict[Path, int]) -> tup
     return canonical, None
 
 
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False,
+    ) as temp:
+        tmp_path = Path(temp.name)
+        try:
+            temp.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            temp.close()
+            tmp_path.replace(path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+
+def cmd_exclusions(args: argparse.Namespace) -> int:
+    root = args.repo.resolve()
+    paths = resolve_external_paths(root)
+    exc_path = Path(args.exclusions).resolve() if args.exclusions else Path(paths["exclusions_path"])
+    head_rev = paths["head_rev"]
+
+    if args.action == "add":
+        if not args.id or not args.file or not args.reason:
+            print("Error: --action add requires --id, --file, and --reason", file=sys.stderr)
+            return 2
+        rel, _, err = _validate_repo_file(root, args.file, {})
+        if err or rel is None:
+            print(f"Error: invalid --file: {err}", file=sys.stderr)
+            return 2
+        file_sha = _file_sha256((root / rel).resolve())
+        entries: list[dict[str, Any]] = []
+        if exc_path.is_file():
+            try:
+                raw = json.loads(exc_path.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(raw, dict)
+                    or raw.get("schema_version") != SCHEMA_VERSION
+                    or raw.get("kind") != "dst.exclusions"
+                    or not isinstance(raw.get("entries"), list)
+                ):
+                    raise ValueError("existing exclusions.json is not valid v2 dst.exclusions")
+                entries = list(raw["entries"])
+            except (OSError, ValueError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+        new_entry = {
+            "id": args.id.strip(),
+            "file": rel,
+            "file_sha256": file_sha,
+            "anchored_rev": head_rev,
+            "reason": args.reason.strip(),
+        }
+        replaced = False
+        for idx, e in enumerate(entries):
+            if isinstance(e, dict) and e.get("id") == new_entry["id"]:
+                entries[idx] = new_entry
+                replaced = True
+                break
+        if not replaced:
+            entries.append(new_entry)
+        doc = {
+            "schema_version": SCHEMA_VERSION,
+            "kind": "dst.exclusions",
+            "entries": entries,
+        }
+        _write_json_atomic(exc_path, doc)
+        out = _envelope(
+            "dst.exclusions.add",
+            ok=True,
+            verdict="PASS",
+            exclusions_path=str(exc_path),
+            entry=new_entry,
+            total_entries=len(entries),
+        )
+        if args.format == "json":
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"- Recorded exclusion `{new_entry['id']}` for `{rel}` in `{exc_path}`")
+        return 0
+
+    # action == "check"
+    if not exc_path.is_file():
+        print(f"Error: exclusions file not found: {exc_path}", file=sys.stderr)
+        return 2
+    staleness = _check_staleness(root, exc_path.parent, head_rev)["exclusions"]
+    # If custom filename was passed, validate directly
+    if exc_path.name != "exclusions.json":
+        try:
+            raw = json.loads(exc_path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(raw, dict)
+                or raw.get("schema_version") != SCHEMA_VERSION
+                or raw.get("kind") != "dst.exclusions"
+                or not isinstance(raw.get("entries"), list)
+            ):
+                staleness = {"status": "malformed", "total": 0, "stale_entries": []}
+        except ValueError:
+            staleness = {"status": "malformed", "total": 0, "stale_entries": []}
+    ok = staleness["status"] == "fresh"
+    out = _envelope(
+        "dst.exclusions.check",
+        ok=ok,
+        verdict="PASS" if ok else "FAIL_STALE_OR_MALFORMED",
+        exclusions_path=str(exc_path),
+        **staleness,
+    )
+    if args.format == "json":
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"# Exclusions Check (`{exc_path}`)")
+        print(f"- Status: `{staleness['status']}` | total: `{staleness['total']}` | stale: `{len(staleness['stale_entries'])}`")
+        print(f"- Verdict: **{out['verdict']}**")
+    return 0 if ok else 1
+
+
 def _classify_gate_payload(payload: dict[str, Any]) -> tuple[str, bool, str]:
-    if "prod_packages_referenced" in payload:
-        ok = payload.get("verdict") == "PASS"
-        return "imports", ok, str(payload.get("verdict"))
-    if "run1_digest" in payload and "run2_digest" in payload:
-        ok = payload.get("verdict") == "PASS_DETERMINISTIC"
-        return "determinism", ok, str(payload.get("verdict"))
-    if "vacuous_faults" in payload and "never_gate_violations" in payload:
-        ok = payload.get("verdict") == "PASS"
-        return "telemetry", ok, str(payload.get("verdict"))
-    if "mutated_files" in payload:
-        ok = payload.get("verdict") == "PASS_BUG_CAUGHT"
-        return "sabotage", ok, str(payload.get("verdict"))
-    if "recommended_plan" in payload:
-        ok = payload.get("status") == "ready"
-        return "preflight", ok, str(payload.get("status"))
-    return "unknown", False, "unrecognized gate JSON"
+    if not isinstance(payload, dict):
+        return "unknown", False, "gate payload is not a JSON object"
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        return "unknown", False, f"expected schema_version={SCHEMA_VERSION}"
+    kind = payload.get("kind")
+    gtype = GATE_KINDS.get(kind) if isinstance(kind, str) else None
+    if not gtype:
+        return "unknown", False, f"unrecognized gate kind {kind!r}"
+    ok = payload.get("ok")
+    verdict = payload.get("verdict")
+    if not isinstance(ok, bool) or not isinstance(verdict, str) or not verdict.strip():
+        return "unknown", False, f"gate {kind!r} missing boolean 'ok' or string 'verdict'"
+    return gtype, ok, verdict
 
 
 def _render_reconcile_markdown(summary: dict[str, Any]) -> str:
     lines = [
         f"# DST Verify Reconciled Audit (`{Path(summary['repo']).name}`)",
         "",
-        f"- Final Verdict: **`{summary['final_verdict']}`**",
+        f"- Final Verdict: **`{summary['verdict']}`**",
         f"- Passes evaluated: `{summary['passes_evaluated']}` (saturation: `{summary['saturation_status']}`)",
         f"- Dimensions covered: `{', '.join(summary['dimensions_covered'])}` (missing: `{', '.join(summary['missing_dimensions']) or 'none'}`)",
         f"- Mechanical gates executed: `{', '.join(sorted(summary['gates'].keys())) or 'none'}` (missing required: `{', '.join(summary['missing_gates']) or 'none'}`)",
@@ -1644,6 +1802,15 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
             contract_errors.append(f"invalid reviewer JSON {rpath}: {exc}")
             continue
 
+        if not isinstance(data, dict):
+            contract_errors.append(f"{rpath}: reviewer JSON must be an object")
+            continue
+
+        if data.get("schema_version") != SCHEMA_VERSION or data.get("kind") != "dst.reviewer":
+            contract_errors.append(
+                f"{rpath}: reviewer JSON must have schema_version={SCHEMA_VERSION} and kind='dst.reviewer'"
+            )
+
         rname = str(data.get("reviewer") or "").strip()
         if not rname:
             contract_errors.append(f"{rpath}: missing 'reviewer' identifier")
@@ -1663,11 +1830,16 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         if proof_type == "static-only":
             contract_errors.append(f"{rname}: static-only review cannot grant APPROVED")
 
+        commands_run = data.get("commands_run")
+        if not isinstance(commands_run, list) or any(not isinstance(c, str) for c in commands_run):
+            contract_errors.append(f"{rname}: 'commands_run' must be a list of strings")
+
         dims = data.get("dimensions_covered")
         if isinstance(dims, list) and dims:
             r_dims = [str(d).strip().lower() for d in dims if str(d).strip()]
-        elif rname.lower() in VALID_DIMENSIONS:
-            r_dims = [rname.lower()]
+            invalid_dims = [d for d in r_dims if d not in VALID_DIMENSIONS]
+            if invalid_dims:
+                contract_errors.append(f"{rname}: invalid dimensions_covered {invalid_dims}")
         else:
             r_dims = []
             contract_errors.append(f"{rname}: missing 'dimensions_covered' list")
@@ -1700,8 +1872,14 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
             title = str(f.get("title") or "").strip()
             evidence = str(f.get("evidence") or "").strip()
             loc_raw = str(f.get("location") or "").strip()
+            change_conditions = f.get("change_conditions")
             if not title or not evidence:
                 contract_errors.append(f"{rname}: finding[{fidx}] missing title or evidence")
+            if change_conditions is not None and not isinstance(change_conditions, str):
+                contract_errors.append(f"{rname}: finding[{fidx}] change_conditions must be a string")
+            change_conditions_str = change_conditions.strip() if isinstance(change_conditions, str) else ""
+            if sev == "blocking" and not change_conditions_str:
+                contract_errors.append(f"{rname}: blocking finding[{fidx}] missing non-empty 'change_conditions'")
             canonical_loc, loc_err = _validate_location(root, loc_raw, line_cache)
             if loc_err or canonical_loc is None:
                 contract_errors.append(f"{rname}: finding[{fidx}] invalid location: {loc_err}")
@@ -1719,6 +1897,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
                     "location": canonical_loc,
                     "evidence": evidence,
                     "counterevidence": str(f.get("counterevidence") or "").strip(),
+                    "change_conditions": change_conditions_str,
                     "remediation": str(f.get("remediation") or "").strip(),
                     "first_pass": pass_num,
                     "reviewers": [rname],
@@ -1728,6 +1907,47 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
             else:
                 if rname not in dedup_findings[dedup_key]["reviewers"]:
                     dedup_findings[dedup_key]["reviewers"].append(rname)
+
+        sabotage_proposals = data.get("sabotage_proposals")
+        if not isinstance(sabotage_proposals, list):
+            contract_errors.append(f"{rname}: 'sabotage_proposals' must be a list")
+            sabotage_proposals = []
+        else:
+            needs_sabotage = any(d in ("wiring", "oracle") for d in r_dims)
+            if needs_sabotage and not sabotage_proposals:
+                contract_errors.append(
+                    f"{rname}: covers wiring/oracle and must include at least one sabotage_proposals entry"
+                )
+            for sidx, sp in enumerate(sabotage_proposals):
+                if not isinstance(sp, dict):
+                    contract_errors.append(f"{rname}: sabotage_proposals[{sidx}] must be an object")
+                    continue
+                sdim = str(sp.get("dimension") or "").strip().lower()
+                if sdim not in ("wiring", "oracle"):
+                    contract_errors.append(
+                        f"{rname}: sabotage_proposals[{sidx}] invalid dimension {sdim!r} (expected wiring or oracle)"
+                    )
+                _, t_err = _validate_location(root, str(sp.get("target") or ""), line_cache)
+                if t_err:
+                    contract_errors.append(f"{rname}: sabotage_proposals[{sidx}] invalid target: {t_err}")
+                if not isinstance(sp.get("mutation"), str) or not sp["mutation"].strip():
+                    contract_errors.append(f"{rname}: sabotage_proposals[{sidx}] missing non-empty mutation")
+
+        resolved_questions = data.get("resolved_questions")
+        if not isinstance(resolved_questions, list):
+            contract_errors.append(f"{rname}: 'resolved_questions' must be a list")
+        else:
+            for qidx, rq in enumerate(resolved_questions):
+                if (
+                    not isinstance(rq, dict)
+                    or not isinstance(rq.get("question"), str)
+                    or not rq["question"].strip()
+                    or not isinstance(rq.get("reason_ruled_out"), str)
+                    or not rq["reason_ruled_out"].strip()
+                ):
+                    contract_errors.append(
+                        f"{rname}: resolved_questions[{qidx}] must have non-empty 'question' and 'reason_ruled_out'"
+                    )
 
         if blocking_count > 0 and verdict == "PASS":
             contract_errors.append(f"{rname}: reported {blocking_count} blocking finding(s) but verdict is PASS")
@@ -1806,21 +2026,23 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     else:
         final_verdict = "BLOCKED"
 
-    summary = {
-        "repo": str(root),
-        "final_verdict": final_verdict,
-        "passes_evaluated": len(sorted_passes),
-        "new_blocking_by_pass": {str(k): v for k, v in sorted(new_blocking_by_pass.items())},
-        "saturation_status": saturation_status,
-        "dimensions_covered": sorted(covered_dims),
-        "missing_dimensions": missing_dims,
-        "gates": gates,
-        "missing_gates": missing_gates,
-        "reviewers": reviewers_summary,
-        "blocking_findings": blocking_findings,
-        "advisory_findings": advisory_findings,
-        "contract_errors": contract_errors,
-    }
+    summary = _envelope(
+        "dst.reconcile",
+        ok=approved,
+        verdict=final_verdict,
+        repo=str(root),
+        passes_evaluated=len(sorted_passes),
+        new_blocking_by_pass={str(k): v for k, v in sorted(new_blocking_by_pass.items())},
+        saturation_status=saturation_status,
+        dimensions_covered=sorted(covered_dims),
+        missing_dimensions=missing_dims,
+        gates=gates,
+        missing_gates=missing_gates,
+        reviewers=reviewers_summary,
+        blocking_findings=blocking_findings,
+        advisory_findings=advisory_findings,
+        contract_errors=contract_errors,
+    )
 
     md = _render_reconcile_markdown(summary)
     if args.out_md:
@@ -1837,15 +2059,19 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--repo", type=Path, default=argparse.SUPPRESS, help="Target repository path")
+    shared.add_argument("--format", choices=["markdown", "json"], default=argparse.SUPPRESS)
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Target repository path")
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_st = sub.add_parser("state-paths", help="Print external persistent & temporary storage paths and staleness status")
+    p_st = sub.add_parser("state-paths", parents=[shared], help="Print external persistent & temporary storage paths and staleness status")
     p_st.add_argument("--mkdir", action="store_true", help="Create the external directories if missing")
 
-    p_pre = sub.add_parser("preflight", help="Check environment/baseline and compute dynamic reviewer tier (S/M/L)")
+    p_pre = sub.add_parser("preflight", parents=[shared], help="Check environment/baseline and compute dynamic reviewer tier (S/M/L)")
     p_pre.add_argument("--sim-dir", required=True, help="Relative path to simulation harness directory")
     p_pre.add_argument("--prod-dir", action="append", help="Optional explicit production package directories")
     p_pre.add_argument("--run-cmd", default=None, help="Optional baseline DST command to verify passes before auditing")
@@ -1855,22 +2081,22 @@ def main() -> int:
     p_pre.add_argument("--use-worktree", action="store_true", help="Plan isolated git worktree sabotage (allows dirty main tree)")
     p_pre.add_argument("--timeout", type=int, default=300, help="Baseline command timeout in seconds")
 
-    p_imp = sub.add_parser("imports", help="Verify sim_dir genuinely imports/calls production packages")
+    p_imp = sub.add_parser("imports", parents=[shared], help="Verify sim_dir genuinely imports/calls production packages")
     p_imp.add_argument("--sim-dir", required=True, help="Relative path to simulation harness directory")
     p_imp.add_argument("--prod-dir", action="append", help="Optional explicit production package directories")
     p_imp.add_argument("--min-prod-packages", type=int, default=1, help="Minimum distinct production packages referenced")
 
-    p_det = sub.add_parser("determinism", help="Run same seed twice and verify byte-identical digest/output")
+    p_det = sub.add_parser("determinism", parents=[shared], help="Run same seed twice and verify byte-identical digest/output")
     p_det.add_argument("--run-cmd", required=True, help="Shell command for one fixed seed (optional {report} placeholder)")
     p_det.add_argument("--timeout", type=int, default=300, help="Timeout per run in seconds")
 
-    p_tel = sub.add_parser("telemetry", help="Validate Armed-vs-Fired, never!, and optional Swarm batch gates from a JSON report")
-    p_tel.add_argument("--report-json", required=True, help="Path to simulation JSON report (single run or batch with seeds/runs)")
+    p_tel = sub.add_parser("telemetry", parents=[shared], help="Validate Armed-vs-Fired, never!, and optional Swarm batch gates from a v2 dst.report JSON")
+    p_tel.add_argument("--report-json", required=True, help="Path to simulation v2 dst.report JSON (single run or batch with seeds)")
     p_tel.add_argument("--require-fault", action="append", help="Fault name that must have fired > 0 in the report (repeatable)")
     p_tel.add_argument("--require-oracle", action="append", help="Oracle/invariant name that must have checks > 0 (repeatable)")
     p_tel.add_argument("--min-co-occurring", type=int, default=0, help="Min seeds where required faults (or any >=2 faults) co-occurred")
 
-    p_sab = sub.add_parser("sabotage", help="Run DST against a prod mutation, verify compile + failure, and revert/clean up")
+    p_sab = sub.add_parser("sabotage", parents=[shared], help="Run DST against a prod mutation, verify compile + failure, and revert/clean up")
     p_sab.add_argument("--run-cmd", required=True, help="DST command expected to fail under mutation")
     p_sab.add_argument("--build-cmd", default=None, help="Optional build-only command expected to SUCCEED before running DST")
     p_sab.add_argument("--expect-pattern", default=None, help="Optional regex that failure output must match (e.g. Oracle invariant name)")
@@ -1880,7 +2106,7 @@ def main() -> int:
     p_sab.add_argument("--target-file", action="append", help="Restrict in-place mode to specific relative file(s); refuse if other files are dirty")
     p_sab.add_argument("--timeout", type=int, default=300, help="Timeout per command in seconds")
 
-    p_led = sub.add_parser("ledger", help="Initialize, close, or verify explicit closure of coverage_ledger.jsonl")
+    p_led = sub.add_parser("ledger", parents=[shared], help="Initialize, close, or verify explicit closure of coverage_ledger.jsonl")
     p_led.add_argument("--action", choices=["init", "close", "check"], required=True)
     p_led.add_argument("--ledger", default=None, help="Explicit path to coverage_ledger.jsonl (defaults to external persistent path)")
     p_led.add_argument("--audit-json", default=None, help="audit_nondeterminism.py --format json output (for init)")
@@ -1894,7 +2120,14 @@ def main() -> int:
     p_led.add_argument("--primitive", action="append", help="Generalized fault/op/oracle primitive(s) added (for close, repeatable)")
     p_led.add_argument("--min-bugfix-score", type=int, default=3, help="Minimum bugfix signal score to seed into ledger (default: 3)")
 
-    p_rec = sub.add_parser("reconcile", help="Mechanically validate reviewer JSONs, locations, gates, and project final verdict")
+    p_exc = sub.add_parser("exclusions", parents=[shared], help="Add or check version-anchored entries in exclusions.json")
+    p_exc.add_argument("--action", choices=["add", "check"], required=True)
+    p_exc.add_argument("--exclusions", default=None, help="Explicit path to exclusions.json (defaults to external persistent path)")
+    p_exc.add_argument("--id", default=None, help="Unique exclusion identifier (for add)")
+    p_exc.add_argument("--file", default=None, help="Repo-relative file path to anchor via SHA-256 (for add)")
+    p_exc.add_argument("--reason", default=None, help="Concrete justification for excluding this file/item (for add)")
+
+    p_rec = sub.add_parser("reconcile", parents=[shared], help="Mechanically validate reviewer JSONs, locations, gates, and project final verdict")
     p_rec.add_argument("--reviewer-json", action="append", required=True, help="Path to a reviewer JSON result (repeatable)")
     p_rec.add_argument("--gate-json", action="append", help="Path to a mechanical gate JSON output (imports/determinism/telemetry/sabotage/preflight)")
     p_rec.add_argument("--ledger", default=None, help="Optional coverage_ledger.jsonl to enforce 0 open seed rows")
@@ -1919,6 +2152,8 @@ def main() -> int:
         return cmd_sabotage(args)
     if args.command == "ledger":
         return cmd_ledger(args)
+    if args.command == "exclusions":
+        return cmd_exclusions(args)
     if args.command == "reconcile":
         return cmd_reconcile(args)
     return 2

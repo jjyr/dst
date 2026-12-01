@@ -167,7 +167,7 @@ def mine_bugfixes(
 
         candidates.append(
             {
-                "sha": sha[:8],
+                "sha": sha[:10],
                 "full_sha": sha,
                 "date": date_str,
                 "subject": subject,
@@ -193,6 +193,10 @@ def mine_bugfixes(
         item.pop("full_sha", None)
 
     return {
+        "schema_version": 2,
+        "kind": "dst.bugfixes",
+        "ok": True,
+        "verdict": "PASS",
         "repo": str(repo),
         "target_filtered": target,
         "max_scan": max_scan,

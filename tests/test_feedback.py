@@ -58,7 +58,10 @@ class FeedbackAndSwarmTelemetryTest(unittest.TestCase):
             "--primitive", "oracle:at_most_once",
         )
         self.assertEqual(closed.returncode, 0, closed.stderr)
-        closed_row = json.loads(closed.stdout)
+        closed_out = json.loads(closed.stdout)
+        self.assertEqual(closed_out["schema_version"], 2)
+        self.assertEqual(closed_out["kind"], "dst.ledger.close")
+        closed_row = closed_out["row"]
         self.assertEqual(closed_row["status"], "covered")
         self.assertEqual(closed_row["gap_types"], ["failpoint", "oracle", "swarm_weight"])
         self.assertIn("fault:crash_after_external_write", closed_row["primitives"])
@@ -73,12 +76,20 @@ class FeedbackAndSwarmTelemetryTest(unittest.TestCase):
 
         # Reconcile validates --feedback-row against ledger
         reviewer = self.write_json("reviewer.json", {
+            "schema_version": 2,
+            "kind": "dst.reviewer",
             "reviewer": "independent-reviewer",
+            "pass": 1,
             "verdict": "PASS",
             "proof_type": "read-only",
+            "commands_run": [],
             "dimensions_covered": ["wiring", "faults", "oracle"],
             "reviewed_files": ["scripts/verify_dst.py"],
             "findings": [],
+            "sabotage_proposals": [
+                {"dimension": "wiring", "target": "scripts/verify_dst.py:1", "mutation": "break guard"}
+            ],
+            "resolved_questions": [],
         })
         rec_ok = self.verify(
             "reconcile",
@@ -136,6 +147,8 @@ class FeedbackAndSwarmTelemetryTest(unittest.TestCase):
         # 4 random seeds: crash_after_write is armed probabilistically and fires in 2 seeds,
         # co-occurring with clock_skew in seed 2 and storage_busy in seed 4.
         batch_report = self.write_json("swarm-batch.json", {
+            "schema_version": 2,
+            "kind": "dst.report",
             "seeds": [
                 {
                     "seed": 1,
@@ -195,6 +208,8 @@ class FeedbackAndSwarmTelemetryTest(unittest.TestCase):
     def test_swarm_batch_telemetry_rejects_isolated_only_or_vacuous_or_never(self):
         # crash_after_write fires ONLY in isolation (never co-occurs with another fault)
         isolated_report = self.write_json("isolated.json", {
+            "schema_version": 2,
+            "kind": "dst.report",
             "seeds": [
                 {
                     "seed": 1,
@@ -221,7 +236,9 @@ class FeedbackAndSwarmTelemetryTest(unittest.TestCase):
 
         # Fault armed across batch but never fired -> vacuous
         vacuous_report = self.write_json("vacuous.json", {
-            "runs": [
+            "schema_version": 2,
+            "kind": "dst.report",
+            "seeds": [
                 {"seed": 1, "faults": {"dead_fp": {"armed": 2, "fired": 0}}},
                 {"seed": 2, "faults": {"dead_fp": {"armed": 1, "fired": 0}}},
             ],
@@ -234,6 +251,8 @@ class FeedbackAndSwarmTelemetryTest(unittest.TestCase):
 
         # never! hit in one seed fails the whole batch
         never_report = self.write_json("never.json", {
+            "schema_version": 2,
+            "kind": "dst.report",
             "seeds": [
                 {"seed": 1, "faults": {"fp": {"armed": 1, "fired": 1}}, "never": {"blocked_command": 0}},
                 {"seed": 2, "faults": {"fp": {"armed": 1, "fired": 1}}, "never": {"blocked_command": 1}},

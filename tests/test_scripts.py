@@ -383,12 +383,27 @@ class VerifyDstTest(unittest.TestCase):
             self.assertEqual(det.returncode, 0, det.stderr)
             self.assertEqual(json.loads(det.stdout)["verdict"], "PASS_DETERMINISTIC")
 
-            # 3. telemetry check rejects vacuous fault and ignores boolean flags like never_gate_passed: true
+            # 3. telemetry check enforces canonical v2 dst.report schema and rejects vacuous faults
             rep = repo / "report.json"
-            rep.write_text(json.dumps({"coverage": {"never_gate_passed": True}, "faults": [{"name": "disk_busy", "armed": 2, "fired": 0}]}), encoding="utf-8")
-            tel = run_script("verify_dst.py", "--format", "json", "telemetry", "--report-json", str(rep))
+            rep.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "kind": "dst.report",
+                        "seed": 1,
+                        "faults": {"disk_busy": {"armed": 2, "fired": 0}},
+                        "oracles": {"monotonic": 5},
+                        "never": {"blocked_command": 0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tel = run_script("verify_dst.py", "telemetry", "--report-json", str(rep), "--format", "json")
             self.assertEqual(tel.returncode, 1)
             tel_data = json.loads(tel.stdout)
+            self.assertEqual(tel_data["schema_version"], 2)
+            self.assertEqual(tel_data["kind"], "dst.gate.telemetry")
+            self.assertFalse(tel_data["ok"])
             self.assertEqual(len(tel_data["vacuous_faults"]), 1)
             self.assertEqual(len(tel_data["never_gate_violations"]), 0)
             rep.unlink()
@@ -463,14 +478,22 @@ class VerifyDstTest(unittest.TestCase):
 
             env = {"DST_STATE_DIR": state_dir}
             st1 = json.loads(
-                run_script("verify_dst.py", "--repo", str(repo), "--format", "json", "state-paths", "--mkdir", env=env).stdout
+                run_script("verify_dst.py", "--repo", str(repo), "state-paths", "--mkdir", "--format", "json", env=env).stdout
             )
+            self.assertEqual(st1["schema_version"], 2)
+            self.assertEqual(st1["kind"], "dst.state_paths")
             pdir = Path(st1["persistent_dir"])
             (pdir / "blueprint.md").write_text(f"# Blueprint\nRepository: {repo.name}\nRevision: {rev1}\n", encoding="utf-8")
-            (pdir / "exclusions.json").write_text(
-                json.dumps([{"id": "e1", "file": "src/core.rs", "file_sha256": hashlib.sha256(target.read_bytes()).hexdigest(), "anchored_rev": rev1}]),
-                encoding="utf-8",
+            exc_add = run_script(
+                "verify_dst.py", "--repo", str(repo), "exclusions",
+                "--action", "add", "--id", "e1", "--file", "src/core.rs", "--reason", "pure helper",
+                "--format", "json", env=env,
             )
+            self.assertEqual(exc_add.returncode, 0, exc_add.stderr)
+            self.assertEqual(json.loads(exc_add.stdout)["kind"], "dst.exclusions.add")
+
+            exc_chk = run_script("verify_dst.py", "--repo", str(repo), "exclusions", "--action", "check", "--format", "json", env=env)
+            self.assertEqual(exc_chk.returncode, 0, exc_chk.stderr)
 
             fresh = json.loads(
                 run_script("verify_dst.py", "--repo", str(repo), "--format", "json", "state-paths", env=env).stdout
@@ -488,6 +511,10 @@ class VerifyDstTest(unittest.TestCase):
             self.assertEqual(stale["staleness"]["blueprint"]["status"], "stale")
             self.assertEqual(stale["staleness"]["exclusions"]["status"], "stale")
             self.assertEqual(len(stale["staleness"]["exclusions"]["stale_entries"]), 1)
+            self.assertEqual(
+                run_script("verify_dst.py", "--repo", str(repo), "exclusions", "--action", "check", "--format", "json", env=env).returncode,
+                1,
+            )
 
     def test_preflight_dynamic_tiers_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -525,7 +552,10 @@ class VerifyDstTest(unittest.TestCase):
                 "--sim-dir", "crates/sim", "--subagents-available", "false",
             )
             self.assertEqual(no_sub.returncode, 1)
-            self.assertEqual(json.loads(no_sub.stdout)["status"], "blocked")
+            no_sub_data = json.loads(no_sub.stdout)
+            self.assertEqual(no_sub_data["kind"], "dst.gate.preflight")
+            self.assertFalse(no_sub_data["ok"])
+            self.assertEqual(no_sub_data["verdict"], "BLOCKED")
 
             # Fail closed on failing baseline --run-cmd
             bad_base = run_script(
@@ -533,7 +563,7 @@ class VerifyDstTest(unittest.TestCase):
                 "--sim-dir", "crates/sim", "--run-cmd", f"{sys.executable} -c \"import sys; sys.exit(1)\"",
             )
             self.assertEqual(bad_base.returncode, 1)
-            self.assertEqual(json.loads(bad_base.stdout)["status"], "blocked")
+            self.assertEqual(json.loads(bad_base.stdout)["verdict"], "BLOCKED")
 
             # Tier M (medium size, without vs with fault seams)
             for i in range(8):
@@ -703,21 +733,23 @@ class VerifyDstTest(unittest.TestCase):
             chk_open = run_script("verify_dst.py", "--repo", str(repo), "--format", "json", "ledger", "--action", "check", "--ledger", str(ledger_path))
             self.assertEqual(chk_open.returncode, 1)
 
-            # Prepare mechanical gate JSONs
+            # Prepare canonical v2 mechanical gate JSONs
             g_imp = ext_dir / "g_imp.json"
             g_det = ext_dir / "g_det.json"
             g_tel = ext_dir / "g_tel.json"
             g_sab = ext_dir / "g_sab.json"
-            g_imp.write_text(json.dumps({"prod_packages_referenced": {"engine": 2}, "verdict": "PASS"}), encoding="utf-8")
-            g_det.write_text(json.dumps({"run1_digest": "aaa", "run2_digest": "aaa", "verdict": "PASS_DETERMINISTIC"}), encoding="utf-8")
-            g_tel.write_text(json.dumps({"vacuous_faults": [], "never_gate_violations": [], "verdict": "PASS"}), encoding="utf-8")
-            g_sab.write_text(json.dumps({"mutated_files": ["crates/engine/lib.rs"], "verdict": "PASS_BUG_CAUGHT"}), encoding="utf-8")
+            g_imp.write_text(json.dumps({"schema_version": 2, "kind": "dst.gate.imports", "ok": True, "verdict": "PASS", "prod_packages_referenced": {"engine": 2}}), encoding="utf-8")
+            g_det.write_text(json.dumps({"schema_version": 2, "kind": "dst.gate.determinism", "ok": True, "verdict": "PASS_DETERMINISTIC", "run1_digest": "aaa", "run2_digest": "aaa"}), encoding="utf-8")
+            g_tel.write_text(json.dumps({"schema_version": 2, "kind": "dst.gate.telemetry", "ok": True, "verdict": "PASS", "vacuous_faults": [], "never_gate_violations": []}), encoding="utf-8")
+            g_sab.write_text(json.dumps({"schema_version": 2, "kind": "dst.gate.sabotage", "ok": True, "verdict": "PASS_BUG_CAUGHT", "mutated_files": ["crates/engine/lib.rs"]}), encoding="utf-8")
 
-            # 1. Reconcile rejects hallucinated line number
+            # 1. Reconcile rejects hallucinated line number and missing sabotage_proposals
             bad_rev = ext_dir / "rev_bad.json"
             bad_rev.write_text(
                 json.dumps(
                     {
+                        "schema_version": 2,
+                        "kind": "dst.reviewer",
                         "reviewer": "reviewer-all",
                         "pass": 1,
                         "dimensions_covered": ["wiring", "faults", "oracle"],
@@ -728,6 +760,7 @@ class VerifyDstTest(unittest.TestCase):
                         "findings": [
                             {"severity": "advisory", "title": "note", "location": "crates/engine/lib.rs:999", "evidence": "bad line"}
                         ],
+                        "sabotage_proposals": [],
                         "resolved_questions": [],
                     }
                 ),
@@ -739,10 +772,13 @@ class VerifyDstTest(unittest.TestCase):
                 "--gate-json", str(g_imp), "--gate-json", str(g_det), "--gate-json", str(g_tel), "--gate-json", str(g_sab),
             )
             self.assertEqual(rec_bad.returncode, 1)
-            self.assertTrue(any("out of bounds" in e for e in json.loads(rec_bad.stdout)["contract_errors"]))
+            bad_errs = json.loads(rec_bad.stdout)["contract_errors"]
+            self.assertTrue(any("out of bounds" in e for e in bad_errs))
+            self.assertTrue(any("sabotage_proposals" in e for e in bad_errs))
 
             # Close all 3 ledger rows and verify re-init preserves closed rows
             rows = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(any(r["kind"] == "seam" and r.get("category") == "wall_clock" for r in rows))
             rows[0].update({"status": "covered", "coverage_ref": "crates/sim/main.rs:1"})
             rows[1].update({"status": "not_applicable", "reason": "outside simulated core"})
             rows[2].update({"status": "deferred", "reason": "tracked in follow-up wave"})
@@ -766,6 +802,8 @@ class VerifyDstTest(unittest.TestCase):
             rev_p1 = ext_dir / "rev_p1.json"
             rev_p2 = ext_dir / "rev_p2.json"
             base_rev = {
+                "schema_version": 2,
+                "kind": "dst.reviewer",
                 "reviewer": "reviewer-all",
                 "dimensions_covered": ["wiring", "faults", "oracle"],
                 "verdict": "PASS",
@@ -773,7 +811,16 @@ class VerifyDstTest(unittest.TestCase):
                 "commands_run": [],
                 "reviewed_files": ["crates/engine/lib.rs", "crates/sim/main.rs"],
                 "findings": [
-                    {"severity": "advisory", "title": "minor note", "location": "crates/engine/lib.rs:2", "evidence": "checked"}
+                    {
+                        "severity": "advisory",
+                        "title": "minor note",
+                        "location": "crates/engine/lib.rs:2",
+                        "evidence": "checked",
+                        "change_conditions": "none",
+                    }
+                ],
+                "sabotage_proposals": [
+                    {"dimension": "wiring", "target": "crates/engine/lib.rs:1", "mutation": "flip guard"}
                 ],
                 "resolved_questions": [],
             }
@@ -790,9 +837,13 @@ class VerifyDstTest(unittest.TestCase):
             )
             self.assertEqual(rec_ok.returncode, 0, rec_ok.stdout + rec_ok.stderr)
             rec_data = json.loads(rec_ok.stdout)
-            self.assertEqual(rec_data["final_verdict"], "APPROVED")
+            self.assertEqual(rec_data["schema_version"], 2)
+            self.assertEqual(rec_data["kind"], "dst.reconcile")
+            self.assertTrue(rec_data["ok"])
+            self.assertEqual(rec_data["verdict"], "APPROVED")
             self.assertEqual(rec_data["saturation_status"], "saturated")
             self.assertEqual(len(rec_data["advisory_findings"]), 1)  # deduplicated across pass 1 & pass 2
+            self.assertEqual(rec_data["advisory_findings"][0]["change_conditions"], "none")
             self.assertTrue(out_md.is_file())
             self.assertIn("APPROVED", out_md.read_text(encoding="utf-8"))
 
@@ -849,7 +900,10 @@ class TriageSeedTest(unittest.TestCase):
     def test_repro_classification_and_corpus_dedup(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            # Deterministic failure -> packet saved outside repo in $TMPDIR
+            # Deterministic failure -> packet saved in unified dst-tmp-<slug>-<10hex> dir matching verify_dst.py
+            st_temp = json.loads(
+                run_script("verify_dst.py", "--repo", str(repo), "--format", "json", "state-paths").stdout
+            )["temporary_dir"]
             rep = run_script(
                 "triage_seed.py",
                 "--repo",
@@ -864,19 +918,50 @@ class TriageSeedTest(unittest.TestCase):
             )
             self.assertEqual(rep.returncode, 0, rep.stderr)
             data = json.loads(rep.stdout)
-            self.assertEqual(data["classification"], "DETERMINISTIC_FAILURE")
+            self.assertEqual(data["schema_version"], 2)
+            self.assertEqual(data["kind"], "dst.triage.repro")
+            self.assertEqual(data["verdict"], "DETERMINISTIC_FAILURE")
             packet = Path(data["packet_path"])
             self.assertTrue(packet.is_file())
+            self.assertEqual(str(packet.parent), st_temp)
             self.assertFalse(str(packet).startswith(str(repo.resolve())))
             packet.unlink()
 
-            # Corpus recording deduplicates cleanly
+            # Corpus recording deduplicates cleanly and supports --format json
             corpus = repo / "regressions.txt"
-            r1 = run_script("triage_seed.py", "record", "--corpus", str(corpus), "--scenario", "chaos", "--seed", "42", "--ops", "60", "--note", "Bug #1")
-            r2 = run_script("triage_seed.py", "record", "--corpus", str(corpus), "--scenario", "chaos", "--seed", "42", "--ops", "60", "--note", "Bug #1")
+            r1 = run_script("triage_seed.py", "record", "--corpus", str(corpus), "--scenario", "chaos", "--seed", "42", "--ops", "60", "--note", "Bug #1", "--format", "json")
+            r2 = run_script("triage_seed.py", "record", "--corpus", str(corpus), "--scenario", "chaos", "--seed", "42", "--ops", "60", "--note", "Bug #1", "--format", "json")
             self.assertEqual(r1.returncode, 0)
             self.assertEqual(r2.returncode, 0)
+            self.assertEqual(json.loads(r1.stdout)["verdict"], "RECORDED")
+            self.assertEqual(json.loads(r2.stdout)["verdict"], "ALREADY_RECORDED")
             self.assertEqual(len(corpus.read_text(encoding="utf-8").splitlines()), 1)
+
+            # validate-verdict enforces canonical v2 dst.triage.verdict handoff contract
+            (repo / "src").mkdir(exist_ok=True)
+            (repo / "src" / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+            verdict_path = Path(st_temp) / "triage-verdict-test.json"
+            verdict_path.parent.mkdir(parents=True, exist_ok=True)
+            verdict_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "kind": "dst.triage.verdict",
+                        "verdict": "PROD_BUG",
+                        "proof_type": "executed",
+                        "repro": {"run_cmd": "pytest", "scenario": "chaos", "seed": 42, "packet_path": str(packet)},
+                        "root_cause": {"location": "src/app.py:2", "violated_contract": "monotonic revision"},
+                        "evidence": "3/3 repro",
+                        "counterevidence": "checked fake fidelity",
+                        "recommended_fix": {"boundary": "src/app.py", "siblings": []},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            val_ok = run_script("triage_seed.py", "--repo", str(repo), "validate-verdict", "--verdict-json", str(verdict_path), "--format", "json")
+            self.assertEqual(val_ok.returncode, 0, val_ok.stdout + val_ok.stderr)
+            self.assertEqual(json.loads(val_ok.stdout)["verdict"], "PASS")
+            verdict_path.unlink()
 
     def test_extracts_snippets_for_extended_languages(self):
         with tempfile.TemporaryDirectory() as tmp:

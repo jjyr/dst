@@ -710,6 +710,10 @@ def scan_repo(
     }
 
     return {
+        "schema_version": 2,
+        "kind": "dst.audit",
+        "ok": True,
+        "verdict": "PASS",
         "repo": str(root),
         "languages": detected,
         "scopes": scopes or ["."],
@@ -783,17 +787,23 @@ def main() -> int:
         max_dual_writes=args.max_dual_writes,
     )
 
+    violated: dict[str, int] = {}
+    if args.strict_categories:
+        strict = {c.strip() for c in args.strict_categories.split(",") if c.strip()}
+        violated = {c: report["counts_by_category"].get(c, 0) for c in strict if report["counts_by_category"].get(c, 0) > 0}
+        if violated:
+            report["ok"] = False
+            report["verdict"] = "FAIL_STRICT_CATEGORIES"
+            report["strict_violations"] = violated
+
     if args.format == "json":
         print(json.dumps(report, indent=2))
     else:
         print(render_markdown(report))
 
-    if args.strict_categories:
-        strict = {c.strip() for c in args.strict_categories.split(",") if c.strip()}
-        violated = {c: report["counts_by_category"].get(c, 0) for c in strict if report["counts_by_category"].get(c, 0) > 0}
-        if violated:
-            print(f"Strict nondeterminism gate failed: {violated}", file=sys.stderr)
-            return 1
+    if violated:
+        print(f"Strict nondeterminism gate failed: {violated}", file=sys.stderr)
+        return 1
     return 0
 
 

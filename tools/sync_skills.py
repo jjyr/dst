@@ -25,7 +25,7 @@ SKILL_MANIFEST: dict[str, dict[str, list[str]]] = {
             "verify_dst.py",
             "triage_seed.py",
         ],
-        "references": ["principles.md"],
+        "references": ["principles.md", "protocol.md"],
     },
     "dst-mine": {
         "scripts": [
@@ -33,7 +33,7 @@ SKILL_MANIFEST: dict[str, dict[str, list[str]]] = {
             "mine_bugfixes.py",
             "verify_dst.py",
         ],
-        "references": ["principles.md"],
+        "references": ["principles.md", "protocol.md"],
     },
     "dst-build": {
         "scripts": [
@@ -42,6 +42,7 @@ SKILL_MANIFEST: dict[str, dict[str, list[str]]] = {
         ],
         "references": [
             "principles.md",
+            "protocol.md",
             "feedback.md",
             "rust.md",
             "go.md",
@@ -57,14 +58,14 @@ SKILL_MANIFEST: dict[str, dict[str, list[str]]] = {
             "verify_dst.py",
             "mine_bugfixes.py",
         ],
-        "references": ["principles.md", "feedback.md"],
+        "references": ["principles.md", "protocol.md", "feedback.md"],
     },
     "dst-triage": {
         "scripts": [
             "triage_seed.py",
             "audit_nondeterminism.py",
         ],
-        "references": ["principles.md"],
+        "references": ["principles.md", "protocol.md"],
     },
     "dst-fix": {
         "scripts": [
@@ -72,14 +73,14 @@ SKILL_MANIFEST: dict[str, dict[str, list[str]]] = {
             "audit_nondeterminism.py",
             "verify_dst.py",
         ],
-        "references": ["principles.md"],
+        "references": ["principles.md", "protocol.md"],
     },
     "dst-feedback": {
         "scripts": [
             "verify_dst.py",
             "triage_seed.py",
         ],
-        "references": ["principles.md", "feedback.md"],
+        "references": ["principles.md", "protocol.md", "feedback.md"],
     },
 }
 
