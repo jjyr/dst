@@ -11,7 +11,7 @@ Read [references/principles.md](references/principles.md) first.
 
 ## Phase Ownership (Hard Boundary)
 
-1. **Step 0 (`preflight`)**: Coordinator resolves paths, checks baseline & cleanliness, and computes Tier S/M/L worker assignments.
+1. **Step 0 (`state-paths` + `preflight`) — Hard Pre-Dispatch Gate**: Coordinator resolves paths, checks baseline & cleanliness, and computes Tier S/M/L worker assignments **before dispatching any reviewer worker**.
 2. **Step 1 (Read-Only Parallel Fan-Out)**: Fresh, zero-bias reviewer subagent(s) inspect source **strictly read-only** and write exclusively to their own `<temporary_dir>/reviewer-<id>.json` (proposing concrete sabotage patches rather than editing the shared repo concurrently).
 3. **Step 2 (Centralized Mechanical Tail)**: Coordinator runs `imports`, `determinism`, `telemetry`, and executes the proposed `sabotage` probes serially inside isolated `--worktree` sandboxes with `--build-cmd` compile verification.
 4. **Step 3 (Mechanical Reconcile)**: Coordinator runs `verify_dst.py reconcile` to mechanically validate all reviewer JSONs, real `path:line` bounds, dimension coverage, executed gates, ledger closure, and clean `git status`, and project the final verdict (`APPROVED` / `CHANGES_REQUESTED` / `BLOCKED`).
@@ -20,9 +20,13 @@ Read [references/principles.md](references/principles.md) first.
 
 ## Step 0: Mechanical Preflight & Dynamic Sizing
 
+> **Hard Gate (Mandatory Before Spawning Any Worker)**:
+> - **No skipping under fast fan-out orchestrators (e.g. `/swarm`)**: Even when a coordinator role favors spawning workers immediately on Turn 1, Step 0 (`state-paths` + `preflight`) is a **hard blocking prerequisite** before dispatching any reviewer worker. Never skip or defer it, and never guess worker count or `<temporary_dir>` manually.
+> - **Skill script path & sandbox rule**: `scripts/verify_dst.py` lives in this skill's directory (`<skill_dir>/scripts/verify_dst.py`, outside the target `<repo>` workspace). In a workspace-restricted sandbox, invoking an out-of-workspace path often fails with `[Errno 2] No such file or directory` instead of `Permission denied`. Do **NOT** treat that as "script missing" and do **NOT** silently degrade to manual `find`/`grep` or skip `state-paths` / `preflight` / `reconcile` — resolve the absolute skill script path and retry with out-of-sandbox permission (or stop and report `BLOCKED` if permission is denied).
+
 ```sh
-python3 scripts/verify_dst.py --repo <repo> --format json state-paths --mkdir
-python3 scripts/verify_dst.py --repo <repo> --format json preflight \
+python3 <skill_dir>/scripts/verify_dst.py --repo <repo> --format json state-paths --mkdir
+python3 <skill_dir>/scripts/verify_dst.py --repo <repo> --format json preflight \
   --sim-dir <sim_dir> \
   --run-cmd "<baseline_dst_cmd>" \
   --usable-slots <host_slot_limit> \
@@ -139,22 +143,22 @@ Run all mechanical gates centrally and write each JSON result into `<temporary_d
 
 ```sh
 # 1. Real-logic imports
-python3 scripts/verify_dst.py --repo <repo> --format json imports --sim-dir <sim_dir> \
+python3 <skill_dir>/scripts/verify_dst.py --repo <repo> --format json imports --sim-dir <sim_dir> \
   > "<temporary_dir>/gate-imports.json"
 
 # 2. Same-seed determinism
-python3 scripts/verify_dst.py --repo <repo> --format json determinism \
+python3 <skill_dir>/scripts/verify_dst.py --repo <repo> --format json determinism \
   --run-cmd "<fixed_seed_cmd_with_{report}>" \
   > "<temporary_dir>/gate-determinism.json"
 
 # 3. Honesty telemetry (Armed-vs-Fired + never!; supports multi-seed Swarm batch reports & --require-fault/--require-oracle/--min-co-occurring)
-python3 scripts/verify_dst.py --repo <repo> --format json telemetry \
+python3 <skill_dir>/scripts/verify_dst.py --repo <repo> --format json telemetry \
   --report-json "<temporary_dir>/dst-report.json" \
   [--require-fault <new_fault> --require-oracle <new_oracle> --min-co-occurring <N>] \
   > "<temporary_dir>/gate-telemetry.json"
 
 # 4. Isolated worktree sabotage (run serially for each wiring & oracle proposal; main worktree stays untouched!)
-python3 scripts/verify_dst.py --repo <repo> --format json sabotage \
+python3 <skill_dir>/scripts/verify_dst.py --repo <repo> --format json sabotage \
   --worktree --patch-file "<temporary_dir>/sabotage-1.patch" \
   --sim-dir <sim_dir> \
   --build-cmd "<compile_only_cmd>" \
@@ -173,7 +177,7 @@ python3 scripts/verify_dst.py --repo <repo> --format json sabotage \
 Do NOT hand-assemble the final verdict. Run the mechanical finalizer:
 
 ```sh
-python3 scripts/verify_dst.py --repo <repo> reconcile \
+python3 <skill_dir>/scripts/verify_dst.py --repo <repo> reconcile \
   --reviewer-json "<temporary_dir>/reviewer-1.json" \
   [--reviewer-json ...] \
   --gate-json "<temporary_dir>/gate-imports.json" \

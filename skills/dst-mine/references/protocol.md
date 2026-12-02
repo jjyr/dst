@@ -48,6 +48,8 @@ Every `--format json` output from `audit_nondeterminism.py`, `mine_bugfixes.py`,
 
 `verify_dst.py` and `triage_seed.py` accept `--repo` and `--format` either before or after the subcommand.
 
+**Script path & sandbox note**: All bundled scripts live under `<skill_dir>/scripts/*.py` (outside the target `<repo>` workspace). Under a workspace-restricted sandbox, invoking a script outside `<repo>` may fail with `[Errno 2] No such file or directory` rather than `Permission denied`. Resolve the absolute skill script path and retry with out-of-sandbox permission — never silently degrade to manual shell scans or skip `state-paths` / `preflight` / `reconcile`.
+
 ## 3. Canonical Input & State Schemas
 
 ### 3.1 Simulation Telemetry Report (`dst-report.json`)
