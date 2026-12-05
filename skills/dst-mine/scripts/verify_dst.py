@@ -459,55 +459,139 @@ def _lookup_metric(totals: dict[str, Any], name: str) -> Any | None:
     return totals.get(name)
 
 
+def _split_csv_args(values: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for raw in values or []:
+        for item in raw.split(","):
+            item = item.strip()
+            if item:
+                out.append(item)
+    return out
+
+
+def _parse_funnel_counts(obj: Any, ctx: str) -> dict[str, int]:
+    funnel = obj.get("funnel")
+    if funnel is None:
+        return {}
+    if not isinstance(funnel, dict):
+        raise ValueError(f"{ctx}.funnel must be an object")
+    parsed: dict[str, int] = {}
+    for k, v in funnel.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{ctx}.funnel keys must be non-empty strings")
+        if not _is_strict_int(v) or v < 0:
+            raise ValueError(f"{ctx}.funnel[{k!r}] must be a non-negative integer")
+        parsed[k] = v
+    return parsed
+
+
+def _load_telemetry_docs(report_path: Path) -> list[dict[str, Any]]:
+    raw = report_path.read_text(encoding="utf-8").strip()
+    if not raw:
+        raise ValueError("report file is empty")
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("report JSON must be an object")
+        return [parsed]
+    except json.JSONDecodeError:
+        docs: list[dict[str, Any]] = []
+        for idx, line in enumerate(raw.splitlines(), start=1):
+            s = line.strip()
+            if not s:
+                continue
+            item = json.loads(s)
+            if not isinstance(item, dict):
+                raise ValueError(f"JSONL line {idx} must be an object")
+            docs.append(item)
+        if not docs:
+            raise ValueError("report JSONL has no valid JSON objects")
+        return docs
+
+
 def cmd_telemetry(args: argparse.Namespace) -> int:
     try:
-        data = json.loads(Path(args.report_json).read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("report JSON must be an object")
-        if data.get("schema_version") != SCHEMA_VERSION or data.get("kind") != "dst.report":
-            raise ValueError(
-                f"report JSON must have schema_version={SCHEMA_VERSION} and kind='dst.report'"
-            )
-
+        docs = _load_telemetry_docs(Path(args.report_json))
         fault_totals: dict[str, dict[str, int]] = {}
         oracle_totals: dict[str, int] = {}
+        funnel_totals: dict[str, int] = {}
         never_hits: list[dict[str, Any]] = []
         co_occurring_by_fault: dict[str, int] = {}
+        observed_suites: set[str] = set()
         multi_fault_seeds = 0
+        seed_count = 0
+        mode = "jsonl" if len(docs) > 1 else "single"
 
-        if "seeds" in data:
-            batch_items = data["seeds"]
-            if not isinstance(batch_items, list) or not batch_items:
-                raise ValueError("batch report 'seeds' must be a non-empty list")
-            mode = "batch"
-            seed_count = len(batch_items)
-            for idx, item in enumerate(batch_items):
-                seed_label = item.get("seed", idx) if isinstance(item, dict) else idx
-                s_faults, s_oracles, s_never = _parse_seed_telemetry(item, f"seeds[{idx}]")
+        for doc_idx, data in enumerate(docs):
+            doc_ctx = f"doc[{doc_idx}]" if len(docs) > 1 else "report"
+            if data.get("schema_version") != SCHEMA_VERSION or data.get("kind") != "dst.report":
+                raise ValueError(
+                    f"{doc_ctx} must have schema_version={SCHEMA_VERSION} and kind='dst.report'"
+                )
+
+            suite_name = data.get("suite")
+            if isinstance(suite_name, str) and suite_name.strip():
+                observed_suites.add(suite_name.strip())
+            suites_field = data.get("suites")
+            if isinstance(suites_field, list):
+                for s in suites_field:
+                    if isinstance(s, str) and s.strip():
+                        observed_suites.add(s.strip())
+            elif isinstance(suites_field, dict):
+                for s in suites_field.keys():
+                    if isinstance(s, str) and s.strip():
+                        observed_suites.add(s.strip())
+
+            for fk, fv in _parse_funnel_counts(data, doc_ctx).items():
+                funnel_totals[fk] = funnel_totals.get(fk, 0) + fv
+
+            if "seeds" in data:
+                batch_items = data["seeds"]
+                if not isinstance(batch_items, list) or not batch_items:
+                    raise ValueError(f"{doc_ctx}.seeds must be a non-empty list")
+                if len(docs) == 1:
+                    mode = "batch"
+                seed_count += len(batch_items)
+                for idx, item in enumerate(batch_items):
+                    seed_label = item.get("seed", idx) if isinstance(item, dict) else idx
+                    s_faults, s_oracles, s_never = _parse_seed_telemetry(item, f"{doc_ctx}.seeds[{idx}]")
+                    if isinstance(item, dict):
+                        for fk, fv in _parse_funnel_counts(item, f"{doc_ctx}.seeds[{idx}]").items():
+                            funnel_totals[fk] = funnel_totals.get(fk, 0) + fv
+                    for nh in s_never:
+                        never_hits.append({"name": f"seed[{seed_label}].{nh['name']}", "count": nh["count"]})
+                    fired_in_seed: list[str] = []
+                    for fname, counts in s_faults.items():
+                        agg = fault_totals.setdefault(fname, {"armed": 0, "fired": 0})
+                        agg["armed"] += counts["armed"]
+                        agg["fired"] += counts["fired"]
+                        if counts["fired"] > 0:
+                            fired_in_seed.append(fname)
+                    if len(fired_in_seed) >= 2:
+                        multi_fault_seeds += 1
+                        for fname in fired_in_seed:
+                            co_occurring_by_fault[fname] = co_occurring_by_fault.get(fname, 0) + 1
+                    for oname, ocount in s_oracles.items():
+                        oracle_totals[oname] = oracle_totals.get(oname, 0) + ocount
+            else:
+                seed_count += 1
+                s_faults, s_oracles, s_never = _parse_seed_telemetry(data, doc_ctx)
                 for nh in s_never:
-                    never_hits.append({"name": f"seed[{seed_label}].{nh['name']}", "count": nh["count"]})
-                fired_in_seed: list[str] = []
+                    prefix = f"{suite_name}." if isinstance(suite_name, str) and suite_name.strip() else ""
+                    never_hits.append({"name": f"{prefix}{nh['name']}", "count": nh["count"]})
+                fired_names: list[str] = []
                 for fname, counts in s_faults.items():
                     agg = fault_totals.setdefault(fname, {"armed": 0, "fired": 0})
                     agg["armed"] += counts["armed"]
                     agg["fired"] += counts["fired"]
                     if counts["fired"] > 0:
-                        fired_in_seed.append(fname)
-                if len(fired_in_seed) >= 2:
+                        fired_names.append(fname)
+                if len(fired_names) >= 2:
                     multi_fault_seeds += 1
-                    for fname in fired_in_seed:
+                    for fname in fired_names:
                         co_occurring_by_fault[fname] = co_occurring_by_fault.get(fname, 0) + 1
                 for oname, ocount in s_oracles.items():
                     oracle_totals[oname] = oracle_totals.get(oname, 0) + ocount
-        else:
-            mode = "single"
-            seed_count = 1
-            fault_totals, oracle_totals, never_hits = _parse_seed_telemetry(data, "report")
-            fired_names = [fname for fname, c in fault_totals.items() if c["fired"] > 0]
-            if len(fired_names) >= 2:
-                multi_fault_seeds = 1
-                for fname in fired_names:
-                    co_occurring_by_fault[fname] = 1
     except (OSError, ValueError) as exc:
         print(f"Error: invalid dst.report JSON: {exc}", file=sys.stderr)
         return 2
@@ -518,8 +602,11 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         if counts["armed"] > 0 and counts["fired"] == 0
     ]
 
-    required_faults = list(getattr(args, "require_fault", None) or [])
-    required_oracles = list(getattr(args, "require_oracle", None) or [])
+    required_faults = _split_csv_args(getattr(args, "require_fault", None))
+    required_oracles = _split_csv_args(getattr(args, "require_oracle", None))
+    required_funnel = _split_csv_args(getattr(args, "require_funnel_nonzero", None))
+    required_suites = _split_csv_args(getattr(args, "require_suite", None))
+    min_suites = int(getattr(args, "min_suites", 0) or 0)
     min_co_occurring = int(getattr(args, "min_co_occurring", 0) or 0)
 
     missing_required_faults: list[str] = []
@@ -533,6 +620,19 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         cnt = _lookup_metric(oracle_totals, ro)
         if not _is_strict_int(cnt) or cnt <= 0:
             missing_required_oracles.append(ro)
+
+    missing_required_funnel: list[str] = []
+    for fn_key in required_funnel:
+        cnt = _lookup_metric(funnel_totals, fn_key)
+        if not _is_strict_int(cnt) or cnt <= 0:
+            missing_required_funnel.append(fn_key)
+
+    missing_required_suites = [s for s in required_suites if s not in observed_suites]
+    suite_count_violation = (
+        f"observed suites={len(observed_suites)} < min required {min_suites}"
+        if min_suites > 0 and len(observed_suites) < min_suites
+        else None
+    )
 
     co_occurrence_violations: list[str] = []
     if min_co_occurring > 0:
@@ -553,6 +653,9 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         and not never_hits
         and not missing_required_faults
         and not missing_required_oracles
+        and not missing_required_funnel
+        and not missing_required_suites
+        and suite_count_violation is None
         and not co_occurrence_violations
     )
     result = _envelope(
@@ -565,10 +668,15 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         never_gate_violations=never_hits,
         fault_totals=fault_totals,
         oracle_totals=oracle_totals,
+        funnel_totals=funnel_totals,
+        observed_suites=sorted(observed_suites),
         multi_fault_seeds=multi_fault_seeds,
         co_occurring_seeds_by_fault=co_occurring_by_fault,
         missing_required_faults=missing_required_faults,
         missing_required_oracles=missing_required_oracles,
+        missing_required_funnel=missing_required_funnel,
+        missing_required_suites=missing_required_suites,
+        suite_count_violation=suite_count_violation,
         co_occurrence_violations=co_occurrence_violations,
     )
     if args.format == "json":
@@ -582,10 +690,20 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         for n in never_hits:
             print(f"  - `{n['name']}` (count={n['count']})")
         print(f"- Multi-fault co-occurring seeds: `{multi_fault_seeds}` / `{seed_count}`")
+        if funnel_totals:
+            print(f"- Lifecycle funnel totals: `{funnel_totals}`")
+        if observed_suites:
+            print(f"- Observed suites: `{len(observed_suites)}`")
         if missing_required_faults:
             print(f"- Missing required fired faults: `{', '.join(missing_required_faults)}`")
         if missing_required_oracles:
             print(f"- Missing required oracle checks: `{', '.join(missing_required_oracles)}`")
+        if missing_required_funnel:
+            print(f"- Missing required non-zero funnel stages: `{', '.join(missing_required_funnel)}`")
+        if missing_required_suites:
+            print(f"- Missing required suites: `{', '.join(missing_required_suites)}`")
+        if suite_count_violation:
+            print(f"- Suite count violation: {suite_count_violation}")
         for cv in co_occurrence_violations:
             print(f"- Co-occurrence violation: {cv}")
         print(f"- Verdict: **{result['verdict']}**")
@@ -2090,10 +2208,13 @@ def main() -> int:
     p_det.add_argument("--run-cmd", required=True, help="Shell command for one fixed seed (optional {report} placeholder)")
     p_det.add_argument("--timeout", type=int, default=300, help="Timeout per run in seconds")
 
-    p_tel = sub.add_parser("telemetry", parents=[shared], help="Validate Armed-vs-Fired, never!, and optional Swarm batch gates from a v2 dst.report JSON")
-    p_tel.add_argument("--report-json", required=True, help="Path to simulation v2 dst.report JSON (single run or batch with seeds)")
-    p_tel.add_argument("--require-fault", action="append", help="Fault name that must have fired > 0 in the report (repeatable)")
-    p_tel.add_argument("--require-oracle", action="append", help="Oracle/invariant name that must have checks > 0 (repeatable)")
+    p_tel = sub.add_parser("telemetry", parents=[shared], help="Validate Armed-vs-Fired, never!, lifecycle funnel, and required-suite gates from v2 dst.report JSON/JSONL")
+    p_tel.add_argument("--report-json", required=True, help="Path to simulation v2 dst.report JSON (single, batch with seeds, or multi-suite JSONL)")
+    p_tel.add_argument("--require-fault", action="append", help="Fault name that must have fired > 0 in the report (repeatable or comma-separated)")
+    p_tel.add_argument("--require-oracle", action="append", help="Oracle/invariant name that must have checks > 0 (repeatable or comma-separated)")
+    p_tel.add_argument("--require-funnel-nonzero", action="append", help="Lifecycle funnel stage key that must be > 0 (repeatable or comma-separated)")
+    p_tel.add_argument("--require-suite", action="append", help="Suite name that must appear in report suite telemetry (repeatable or comma-separated)")
+    p_tel.add_argument("--min-suites", type=int, default=0, help="Minimum distinct suites required in report telemetry")
     p_tel.add_argument("--min-co-occurring", type=int, default=0, help="Min seeds where required faults (or any >=2 faults) co-occurred")
 
     p_sab = sub.add_parser("sabotage", parents=[shared], help="Run DST against a prod mutation, verify compile + failure, and revert/clean up")

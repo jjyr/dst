@@ -58,9 +58,9 @@ Interpret `verdict` and `recommended_plan`:
 #### Dimension 1: `wiring` — Real-Logic Wiring Audit (防模拟空转)
 *Question: Does the simulation execute real production code end-to-end, or did it build a toy reimplementation / bypass real layers?*
 1. Trace 3–5 critical simulation operations (writes, sync/RPC, recovery, delivery) line-by-line from `sim/` into production code:
-   - Verify real production handlers, state machines, storage engine (e.g. real SQLite), and wire/protocol codecs run.
-   - Flag any **bypassed production layer** (calling internal helpers to skip auth/framing/outbox/transactions, or duplicating domain rules inside `sim/`).
-   - Verify fakes exist **strictly** at true OS/external boundaries (clock, network, subprocess, third-party HTTP).
+   - Verify real production handlers, outer routers/wrappers, state machines, storage engine (e.g. real SQLite), and wire/protocol codecs run end-to-end.
+   - Flag any **bypassed production layer** (calling internal helpers to skip outer routers, auth/validation/commit wrappers, framing, outbox, or transactions, or duplicating domain rules inside `sim/`).
+   - Verify fakes exist **strictly** at true OS/external boundaries (clock, network, subprocess, third-party HTTP), and check that no DST tests are orphaned outside the repo's gate script.
 2. Propose at least 1 **Production Sabotage Probe** in `sabotage_proposals`: a 1–2 line mutation in **real production code** (never inside `sim/`) that compiles cleanly and breaks a real business rule (e.g., skipping a conflict guard or cleanup).
 
 #### Dimension 2: `faults` — Fault Injection Depth Audit (深度审查注入故障)
@@ -72,7 +72,7 @@ Interpret `verdict` and `recommended_plan`:
    - Network: partitions, one-way drops, byte chunking, mid-flight RST/EOF, half-open blackholes exceeding keepalive timeouts, stale reconnect racing re-pair.
    - Storage: real `SQLITE_BUSY` / `SQLITE_IOERR` on write/commit paths, torn outbox/cache writes, optional full-fsync slice.
    - Clock: per-node skew AND backward NTP jumps.
-   - Confirm faults trigger *during* overlapping writes/restarts/retries (not isolated idle ticks).
+   - Confirm faults trigger *during* overlapping writes/restarts/retries (not isolated idle ticks), and flag unrealistic zero-cost/zero-rate-limit/100%-success mocks that hide real timeout or contention behavior.
 3. **Historical bug & ledger cross-check**: Inspect `<persistent_dir>/coverage_ledger.jsonl` (or run read-only `scripts/mine_bugfixes.py --repo <repo> --limit 100 --diff-top 15`) and flag major historical failure modes or dual-write seed rows that remain unclosed or superficially dismissed.
 
 #### Dimension 3: `oracle` — State & Oracle Depth Audit (深度审查状态检查)
@@ -151,10 +151,11 @@ python3 <skill_dir>/scripts/verify_dst.py --repo <repo> --format json determinis
   --run-cmd "<fixed_seed_cmd_with_{report}>" \
   > "<temporary_dir>/gate-determinism.json"
 
-# 3. Honesty telemetry (Armed-vs-Fired + never!; supports multi-seed Swarm batch reports & --require-fault/--require-oracle/--min-co-occurring)
+# 3. Honesty telemetry (Armed-vs-Fired + never! + optional Swarm funnel & required-suite gates)
 python3 <skill_dir>/scripts/verify_dst.py --repo <repo> --format json telemetry \
   --report-json "<temporary_dir>/dst-report.json" \
   [--require-fault <new_fault> --require-oracle <new_oracle> --min-co-occurring <N>] \
+  [--require-funnel-nonzero <deep_stage> --require-suite <suite_name> --min-suites <N>] \
   > "<temporary_dir>/gate-telemetry.json"
 
 # 4. Isolated worktree sabotage (run serially for each wiring & oracle proposal; main worktree stays untouched!)

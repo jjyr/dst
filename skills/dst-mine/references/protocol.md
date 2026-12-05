@@ -52,21 +52,26 @@ Every `--format json` output from `audit_nondeterminism.py`, `mine_bugfixes.py`,
 
 ## 3. Canonical Input & State Schemas
 
-### 3.1 Simulation Telemetry Report (`dst-report.json`)
+### 3.1 Simulation Telemetry Report (`dst-report.json` / `.jsonl`)
 
-Consumed strictly by `verify_dst.py telemetry --report-json <path>`:
+Strictly schema-validated and checked by `verify_dst.py telemetry --report-json <path>` (exits `2` on any malformed schema or non-integer count; exits `1` on vacuous faults, `never!` hits, missing required suites, or zero required funnel stages):
 
 - **Single run**:
 ```json
 {
   "schema_version": 2,
   "kind": "dst.report",
+  "suite": "optional_suite_name",
   "seed": 42,
   "faults": {
     "crash_after_external_write": {"armed": 1, "fired": 1}
   },
   "oracles": {
     "at_most_once": 14
+  },
+  "funnel": {
+    "attempted": 20,
+    "committed": 8
   },
   "never": {
     "blocked_command": 0
@@ -78,16 +83,21 @@ Consumed strictly by `verify_dst.py telemetry --report-json <path>`:
 {
   "schema_version": 2,
   "kind": "dst.report",
+  "suites": ["optional_suite_a", "optional_suite_b"],
   "seeds": [
     {
       "seed": 101,
       "faults": {"crash_after_external_write": {"armed": 1, "fired": 1}},
       "oracles": {"at_most_once": 14},
+      "funnel": {"attempted": 20, "committed": 8},
       "never": {"blocked_command": 0}
     }
   ]
 }
 ```
+- **Optional fields & multi-suite JSONL**:
+  - `funnel` (optional): `{ "<project_stage_name>": <non-negative int> }` aggregated across all seeds/records; checked via `--require-funnel-nonzero <stage>`.
+  - `suite` / `suites` (optional): suite name(s) emitted in single/batch JSON or multi-suite JSONL (every JSONL line MUST strictly carry `schema_version: 2`, `kind: "dst.report"`, and canonical `faults` / `oracles` / `never` objects — no legacy/alternate schemas); checked via `--require-suite <name>` and `--min-suites <N>`.
 
 ### 3.2 Coverage Ledger (`coverage_ledger.jsonl`)
 

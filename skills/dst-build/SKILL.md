@@ -51,9 +51,14 @@ Do NOT jump straight to a giant random chaos fuzzer before Waves 1–2 are locke
    - Emit a structured `--report-json <path>` summary so `dst-verify` can check it mechanically.
 
 ### Wave 4: Swarm Chaos, Deterministic Shrinker & Regression Corpus
-1. Add a seed-driven `chaos` workload split into focused **Swarm Sub-Profiles** (so fault combinations are not diluted across one flat mix).
+1. Add a seed-driven `chaos` workload split into focused **Swarm Sub-Profiles** (so fault combinations are not diluted across one flat mix):
+   - Separate **fixed-config same-seed A/B KPI comparisons** from **Config-Fuzzed Invariant Swarms** (which randomize production config knobs + correlated fault storms and assert only unconditional hard invariants).
+   - Emit lifecycle **funnel** counters (`attempted -> admitted -> committed -> terminal` + top reject reasons) in `--report-json` so you verify random seeds actually reach deep execution paths rather than aborting at entry guards.
+   - Model realistic external latency, failure rates, and rate-limit queuing (avoid zero-cost mocks), and add deterministic **guaranteed slots** for rare compound fault paths so random Swarm seeds never flake with `armed > 0 && fired == 0`.
 2. Implement a deterministic **Shrinker** (prefix binary search + bounded delta-debugging) that minimizes any failing seed to a 3–10 step op trace.
-3. Add a permanent regression corpus (`corpus/regressions.txt`, format `<scenario> <seed> [ops] # note`) and wire fast CI gates (`corpus` + focused suite + fixed-seed chaos batch).
+3. Add a permanent regression corpus (`corpus/regressions.txt` or structured JSON for polyglot repos) and wire a **repo-owned DST/Swarm gate script**:
+   - Apply **Build-Once & Tiered Instrumentation** principles: pre-build once outside the Swarm loop, bound per-lane concurrency to avoid CPU thrashing, isolate runtime hygiene (clear proxy vars, pin `TZ=UTC` & hash seed, enforce stage timeout, archive failing seed + `repro`), and reserve heavy sanitizers / double-run determinism for PR, round 1, or sampled seeds.
+   - Enforce 0 orphan DST tests in the repo's own gate script and verify required-suite & funnel telemetry (`scripts/verify_dst.py telemetry --require-suite ... --require-funnel-nonzero ...`).
 
 ## Absorb & Generalize External Bug Feedback
 

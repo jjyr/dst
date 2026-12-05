@@ -25,7 +25,7 @@ Read [references/feedback.md](references/feedback.md) and [references/principles
 3. **Build Regression + Wire Into Random-Seed Swarm (`dst-build`)**:
    - Add a minimal deterministic regression for the original bug and lock it into `corpus/regressions.txt`.
    - **Mandatory red-green proof**: reproduce the failure on unpatched code, or — if the fix is already merged — prove via `scripts/verify_dst.py sabotage --worktree` that reverting/mutating the fix makes the new test/oracle fail (`PASS_BUG_CAUGHT`).
-   - Integrate the generalized failpoint, chaos op, and universal oracle into the Wave 4 **random-seed Swarm loop** (and tune Swarm weights/sub-profiles) so random seeds combine the new failure mode with existing faults (restarts, partitions, clock skew, storage errors, concurrent sibling ops).
+   - Integrate the generalized failpoint, chaos op, and universal oracle into the Wave 4 **random-seed Swarm loop** (calibrating fault/cost weights from real observations and adding a deterministic guaranteed slot when compound probability is too low for random seeds to hit reliably) so random seeds combine the new failure mode with existing faults (restarts, partitions, clock skew, storage errors, concurrent sibling ops).
 
 4. **Run Random-Seed Swarm Batch, Verify & Hand Off**:
    - Run a multi-seed random batch and verify mechanically via:
